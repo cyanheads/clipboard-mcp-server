@@ -6,9 +6,9 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `clipboard_read` | Read the current clipboard contents in a requested format. For `auto`, returns the richest explicitly-set format available (files > image > html > rtf > text). `files` is the absolute paths of copied files, one per line; the server never opens them. Images are returned as base64-encoded PNG with dimensions. A macOS clipboard can hold several items (`itemCount`); `item` reads one alone. Oversized content is read in `offset`/`limit` slices tied together by `representationId`. | `format: "text" \| "html" \| "rtf" \| "image" \| "files" \| "auto"`, `item`, `offset`, `limit`, `representationId` | `readOnlyHint: true`, `openWorldHint: false` |
-| `clipboard_write` | Write content to the clipboard. `text` sets plain text. `html` publishes HTML on every platform; macOS and Windows also publish a tag-stripped plain-text fallback that keeps line breaks and tab-separates table cells, while on Linux the markup is the only payload and plain-text requests can receive it too. | `content: string`, `format: "text" \| "html"` | `destructiveHint: true` (replaces current contents) |
-| `clipboard_inspect` | List the types the clipboard offers with their measured byte sizes, a semantic summary of the formats `clipboard_read` can return, and the clipboard's `itemCount`. Useful for deciding which format to request before calling `clipboard_read`. No content returned. | _(none)_ | `readOnlyHint: true`, `openWorldHint: false` |
+| `clipboard_read` | Read the current clipboard contents in a requested format or by exact raw platform type (`type`). For `auto`, returns the richest explicitly-set format available (files > image > html > rtf > text). `files` is the absolute paths of copied files, one per line; the server never opens them. Images are returned as base64-encoded PNG with dimensions; `maxDimension` downscales large PNGs before the 5 MB limit. A macOS clipboard can hold several items (`itemCount`); `item` reads one alone. Oversized content is read in `offset`/`limit` slices tied together by `representationId`. | `format: "text" \| "html" \| "rtf" \| "image" \| "files" \| "auto"`, `type`, `maxDimension`, `item`, `offset`, `limit`, `representationId` | `readOnlyHint: true`, `openWorldHint: false` |
+| `clipboard_write` | Write content to the clipboard, or clear it with `clear: true`. `text` sets plain text. `html` publishes HTML on every platform; macOS and Windows also publish a tag-stripped plain-text fallback (decoding HTML Standard named character references, keeping line breaks, and tab-separating table cells), and macOS prefixes non-ASCII HTML with `<meta charset="utf-8">` when undeclared. Returns `previousFormats` and recoverable non-confidential `previousContent`, with `enrichment.notice` flagging omitted confidential text, pre-write timeouts, or uncaptured formats. | `content: string`, `format: "text" \| "html"`, `clear: boolean` | `destructiveHint: true` (replaces current contents) |
+| `clipboard_inspect` | List the types the clipboard offers with their measured byte sizes, a semantic summary of the formats `clipboard_read` can return, and the clipboard's `itemCount`. Any entry's `rawTypes[].type` can be passed to `clipboard_read({ type })` for a raw read. No content returned. | _(none)_ | `readOnlyHint: true`, `openWorldHint: false` |
 
 ### Resources
 
@@ -37,9 +37,11 @@ The tool surface is platform-agnostic — same tools, same schemas, same behavio
 
 ## Requirements
 
-- Read current clipboard: plain text, HTML, RTF, image (base64 PNG), copied-file paths
-- Write current clipboard: plain text or HTML; HTML includes a tag-stripped plain-text fallback on macOS and Windows
+- Read current clipboard: plain text, HTML, RTF, image (base64 PNG, with optional `maxDimension` downscaling), copied-file paths, or any exact raw platform type (`type`)
+- Write current clipboard: plain text or HTML (with tag-stripped plain-text fallback on macOS and Windows), or clear outright; report `previousFormats`, non-confidential `previousContent`, and loss notices
 - Inspect clipboard types and byte sizes without fetching full content
+- Honor platform confidential clipboard markers (omitting `previousContent` on write/clear and flagging confidential content on read)
+- Bound every clipboard call with a 20 s deadline (and a 5 s pre-write capture budget) so hung clipboard owners fail cleanly as `clipboard_timeout` instead of stalling
 - Cross-platform: macOS, Linux (X11 + Wayland), Windows
 - Platform detection at startup — select appropriate backend, error if clipboard tools not available
 - No clipboard history, no polling/watching, no file access: copied files read as their paths only
@@ -56,14 +58,14 @@ The tool surface is platform-agnostic — same tools, same schemas, same behavio
 
 The service uses a **backend adapter pattern** — a common interface (`ClipboardBackend`) with platform-specific implementations:
 
-| Backend | Platform | Text | HTML | RTF | Image | Files | Inspect |
-|:--------|:---------|:-----|:-----|:----|:------|:------|:--------|
-| `MacosBackend` | darwin | JXA `dataForType` read; JXA `setStringForType` write | JXA `dataForType` | JXA `public.rtf`; else `com.apple.flat-rtfd` converted to RTF through `NSAttributedString` | JXA NSPasteboard (TIFF→PNG) | JXA: each item's `public.file-url`, local `file:` URLs only | JXA `pb.types` |
-| `LinuxX11Backend` | linux (X11) | `xclip -selection clipboard` | `xclip -t text/html` | `xclip -t text/rtf` | `xclip -t image/png` | `xclip -t text/uri-list`, `file:` URIs | `xclip -o -t TARGETS` |
-| `LinuxWaylandBackend` | linux (Wayland) | `wl-paste --no-newline` / `wl-copy` | `wl-paste --no-newline -t text/html` | `wl-paste --no-newline -t text/rtf` | `wl-paste --no-newline -t image/png` | `wl-paste --no-newline -t text/uri-list`, `file:` URIs | `wl-paste --list-types` |
-| `WindowsBackend` | win32 | PowerShell .NET Forms.Clipboard (`UnicodeText`) | PowerShell moves raw `HTML Format` bytes; `cf-html.ts` builds and parses the CF_HTML envelope | PowerShell .NET | PowerShell: registered `PNG` bytes that decode, else `GetImage()` bitmap→PNG | PowerShell `GetFileDropList()` | PowerShell `GetDataObject().GetFormats()` |
+| Backend | Platform | Text | HTML | RTF | Image | Files | Raw / `listTypes` | Inspect |
+|:--------|:---------|:-----|:-----|:----|:------|:------|:------------------|:--------|
+| `MacosBackend` | darwin | JXA `dataForType` read; JXA `setStringForType` write | JXA `dataForType`; non-ASCII writes prefix `<meta charset="utf-8">` when undeclared | JXA `public.rtf`; else `com.apple.flat-rtfd` converted to RTF through `NSAttributedString` | JXA NSPasteboard (TIFF→PNG) | JXA: each item's `public.file-url`, local `file:` URLs only | JXA `pb.types` / `run(argv)` `dataForType` | JXA `pb.types` |
+| `LinuxX11Backend` | linux (X11) | `xclip -selection clipboard` | `xclip -t text/html` | `xclip -t text/rtf` | `xclip -t image/png` | `xclip -t text/uri-list`, `file:` URIs | `xclip -o -t TARGETS` / `-t <type>` (5 ICCCM targets refused) | `xclip -o -t TARGETS` |
+| `LinuxWaylandBackend` | linux (Wayland) | `wl-paste --no-newline` / `wl-copy` | `wl-paste --no-newline -t text/html` | `wl-paste --no-newline -t text/rtf` | `wl-paste --no-newline -t image/png` | `wl-paste --no-newline -t text/uri-list`, `file:` URIs | `wl-paste --list-types` / `--no-newline -t <type>` (5 ICCCM targets refused) | `wl-paste --list-types` |
+| `WindowsBackend` | win32 | PowerShell .NET Forms.Clipboard (`UnicodeText`) | PowerShell moves raw `HTML Format` bytes; `cf-html.ts` builds and parses the CF_HTML envelope | PowerShell .NET | PowerShell: registered `PNG` bytes that decode, else `GetImage()` bitmap→PNG | PowerShell `GetFileDropList()` | PowerShell `GetFormats($false)` / stdin JSON `{ type }` | PowerShell `GetDataObject().GetFormats()` |
 
-Both Linux backends decide whether a format is present from the type listing (`TARGETS` / `--list-types`) before reading it, never from a conversion succeeding: an `xclip`-owned selection — the state this server's own X11 writes leave — answers any requested target with its one buffer. `wl-paste` appends `\n` to every type it treats as text unless given `--no-newline`, so every payload read and size measurement passes it.
+Every backend implements `listTypes()` (metadata-only type listing without reading payloads) and `readRaw()` (exact platform type read); the Linux backends also implement `readConfidentialHint()` for bounded reads of `x-kde-passwordManagerHint`. Both Linux backends decide whether a format or raw type is present from the type listing (`TARGETS` / `--list-types`) before reading it, never from a conversion succeeding: an `xclip`-owned selection — the state this server's own X11 writes leave — answers any requested target with its one buffer. `wl-paste` appends `\n` to every type it treats as text unless given `--no-newline`, so every payload read and size measurement passes it.
 
 **`clipboard_inspect` and `clipboard_read` agree.** Every backend reports each listed type in one of three shapes, and `buildInspectResult()` in `types.ts` derives the formats from them:
 
@@ -77,7 +79,7 @@ A `files` type is the one measured entry that does not always make its format av
 
 An image read takes the first image representation that yields PNG bytes, skipping zero-length and undecodable ones, and returns the empty image success only when every listed one is zero-length. On Windows a registered `PNG` format that `System.Drawing` decodes is returned as-is, with the decoded dimensions, before `GetImage()` is tried, since `GetImage()` answers only from `Bitmap` data (which Windows synthesizes from `DeviceIndependentBitmap` / `Format17`, never from `PNG`).
 
-**Classified helper outcomes.** Each backend maps its helper's result onto one of four categories, thrown as a typed sentinel (`clipboardOutcome()` / `isClipboardOutcome()` in `types.ts`); the tools branch on the category and never read message text. Unrecognized helper failures stay ordinary errors.
+**Classified helper outcomes.** Each backend maps its helper's result onto one of five categories, thrown as a typed sentinel (`clipboardOutcome()` / `isClipboardOutcome()` in `types.ts`); the tools branch on the category and never read message text. Unrecognized helper failures stay ordinary errors.
 
 | Category | Tool reason | Linux X11 (`xclip` 0.13 / git builds) | Linux Wayland (`wl-clipboard` ≤ 2.1 / ≥ 2.2) | macOS / Windows |
 |:---|:---|:---|:---|:---|
@@ -85,10 +87,11 @@ An image read takes the first image representation that yields PNG bytes, skippi
 | `format_unavailable` | `format_unavailable` | type absent from `TARGETS`; a race after listing: `Error: target <T> not available` / `cannot convert CLIPBOARD selection to target '<T>'` | type absent from `--list-types`; after listing: `No suitable type of content copied` / `Clipboard content is not available as requested type …` | helper reports the representation absent |
 | `representation_changed` | `representation_changed` | — | — | macOS: the two `changeCount` samples differ; Windows: the two `HTML Format` calls hash differently |
 | `clipboard_unavailable` | `clipboard_unavailable` | `xclip`/`xsel` `ENOENT`; `Can't open display` | `wl-paste`/`wl-copy` `ENOENT`; `Failed to connect to a Wayland server` | Windows `powershell.exe` `ENOENT` |
+| `clipboard_timeout` | `clipboard_timeout` | 20 s call deadline exceeded while waiting on selection owner or helper | 20 s call deadline exceeded while waiting on selection owner or helper | 20 s call deadline exceeded; write/clear timeouts carry any safe captured `previousContent` |
 
-A `clipboard_unavailable` sentinel carries a backend-specific recovery hint — the install command, or the session variable (`DISPLAY`, `WAYLAND_DISPLAY`) to fix — which the tools put on the wire as `data.recovery.hint`.
+A `clipboard_unavailable` sentinel carries a backend-specific recovery hint — the install command, or the session variable (`DISPLAY`, `WAYLAND_DISPLAY`) to fix — which the tools put on the wire as `data.recovery.hint`. A `clipboard_timeout` sentinel is declared `retryable: true` on all three tools.
 
-A macOS or Windows read helper whose output is neither a well-formed `{ present, total, contentBase64, revision }` envelope nor the `{ changed: true }` a macOS script prints for a mid-read change fails as a SerializationError (-32070) from `parseRangedReadEnvelope()` — never a `ValidationError`, which would blame the caller's input, and never `format_unavailable`. An `itemCount` or `omittedPaths` an envelope carries must be a non-negative integer, and a macOS envelope must carry `itemCount`. The error carries no helper output, since that output can hold clipboard bytes.
+A macOS or Windows read helper whose output is neither a well-formed `{ present, total, contentBase64, revision }` envelope nor the `{ changed: true }` a macOS script prints for a mid-read change fails as a SerializationError (-32070) from `parseRangedReadEnvelope()` — never a `ValidationError`, which would blame the caller's input, and never `format_unavailable`. Optional fields validated on the envelope are `encoding` (`'utf-8' | 'base64'`, required on raw reads), `confidential` (`boolean`), `width`/`height` (`number`), and non-negative integer `itemCount` / `omittedPaths` (a macOS envelope must carry `itemCount`). The error carries no helper output, since that output can hold clipboard bytes.
 
 **Backend selection at startup:**
 1. Check `process.platform`
@@ -96,7 +99,7 @@ A macOS or Windows read helper whose output is neither a well-formed `{ present,
 3. Verify the required CLI tool with the platform-native PATH probe (`which` on Linux, `where.exe` on Windows)
 4. If tool not found → startup error with install guidance
 
-The service is thin: no retries (clipboard ops are local and near-instant), no HTTP resilience. Its job is to encapsulate platform detection, subprocess spawning, and format conversion.
+The service is thin: no retries (clipboard ops are local and near-instant), no HTTP resilience. Its job is to encapsulate platform detection, subprocess spawning, per-call deadlines (`20 s` total, `5 s` pre-write capture budget) and `ctx.signal` cancellation, confidential-marker handling, PNG downscaling (`png-scale.ts`), and format conversion.
 
 ---
 
@@ -131,7 +134,7 @@ Each step is independently testable.
 
 An agent that wants "what did I copy?" should get the richest explicitly-set type. Images and HTML carry information that plain text silently loses. The priority is based on information density, not frequency — text is the most common, but `auto` returning text when the user just copied a rich table from a browser would be a silent downgrade. Files rank first so a file-manager copy resolves to its paths rather than the icon image it publishes beside them.
 
-`auto` reads the listed formats in that order and moves on only when a read reports its format absent (`format_unavailable`) — the case of an image listed with bytes no decoder accepts, or a macOS flat RTFD that does not convert. Any other failure (`representation_changed`, `clipboard_unavailable`, `content_too_large`) ends the call, and a `representationId` continuation is compared against the format actually read.
+`auto` reads the listed formats in that order and moves on only when a read reports its format absent (`format_unavailable`) — the case of an image listed with bytes no decoder accepts, or a macOS flat RTFD that does not convert. Any other failure (`representation_changed`, `clipboard_unavailable`, `clipboard_timeout`, `content_too_large`) ends the call, and a `representationId` continuation is compared against the format actually read.
 
 **Critical distinction**: use `pb.types` rather than `availableTypeFromArray` for format detection. `availableTypeFromArray` claims types the pasteboard cannot actually supply (a text clipboard returns `true` for a PNG availability check), and `pb.stringForType($.NSPasteboardTypeHTML)` returns null for plain-text clipboards despite it claiming HTML is available. `pb.types` lists the types the owner declared plus the translations AppKit can supply — `public.tiff` beside a `public.png`, `public.utf8-plain-text` beside `public.utf16-plain-text` or `public.rtf` — and a declared type can have nil data (`pbcopy` of RTF-header input leaves `public.utf8-plain-text` declared and unset). Inspection therefore reads `dataForType` for every listed type and reports nil as `measurementFailed`, which does not make the format available.
 
@@ -177,7 +180,9 @@ On macOS and Windows, HTML writes publish both HTML and an auto-generated, tag-s
 - A table row goes on its own line, with a tab before every cell (`td` or `th`) but the row's first; `dt`, `dd`, and `hr` break lines like any other block, so they never run together.
 - `<pre>` keeps its whitespace; elsewhere whitespace collapses to one space, dropped beside a line break or tab.
 - `xmp` and `plaintext` content is kept verbatim in its own block (`xmp` to its end tag, `plaintext` to the end of input); `script`, `style`, `title`, `textarea`, `noscript`, `iframe`, `noembed`, and `noframes` content is dropped. List markers and numbering are not generated.
-- Comments are dropped, including the abrupt `<!-->` and `<!--->` closes and the `--!>` end. So are the bogus comments the tokenizer makes of `<?…>`, `<!x…>` (`<!DOCTYPE …>` among them), `</ x>`, `</>`, `<![CDATA[…]]>`, and Word's `<![if …]>`, each ending at its first `>`. A `<` followed by an ASCII letter is always a tag, and input that ends inside a tag drops it. Character references are decoded once; output uses LF.
+- Comments are dropped, including the abrupt `<!-->` and `<!--->` closes and the `--!>` end. So are the bogus comments the tokenizer makes of `<?…>`, `<!x…>` (`<!DOCTYPE …>` among them), `</ x>`, `</>`, `<![CDATA[…]]>`, and Word's `<![if …]>`, each ending at its first `>`. A `<` followed by an ASCII letter is always a tag, and input that ends inside a tag drops it. Character references are decoded once per text run in O(n) time: all 2,231 WHATWG HTML Standard named character references (case-sensitive, longest-match, multi-codepoint expansions such as `&NotEqualTilde;` and `&ThickSpace;`, and data-state legacy no-semicolon rules via `entities`'s `HtmlEntityDecoder` in `DecodingMode.Legacy`) plus semicolon-terminated decimal (`&#169;`) and hexadecimal (`&#xA9;`, `&#XA9;`) numeric references (emitting surrogate pairs for astral code points, and passing NUL, lone surrogates, values above `U+10FFFF`, and non-semicolon numeric references through as written). Output uses LF.
+
+On macOS, AppKit (`NSAttributedString`, `NSTextView`) decodes undeclared `public.html` bytes as Windows-1252. `prepareMacosHtml()` in `macos-backend.ts` therefore prefixes non-ASCII HTML with `<meta charset="utf-8">` unless the input is ASCII-only, starts with a UTF-8 BOM (`U+FEFF`, which AppKit honors over `<meta>`), or already opens (after optional ASCII whitespace) with a closed `<meta ...>` tag declaring `charset="utf-8"` or `http-equiv="content-type"` with `content="...; charset=utf-8"` (parsed in a single linear pass). `clipboard_write`'s returned `byteSize` remains the caller's input byte length; a subsequent `html` read-back reflects the stored prefix.
 
 On Linux the command-line helpers carry exactly one payload per owner, so there is no stripped fallback and a plain-text paste can receive the raw markup:
 
@@ -212,19 +217,67 @@ Windows stores HTML as CF_HTML (`HTML Format`): a UTF-8 header of `Name:Value` l
 
 ### Chunked reads: `representationId`
 
-Every successful `clipboard_read` returns `representationId` = `<format>:<revision>` (`<format>#<item>:<revision>` when `item` was passed), where each backend derives the revision in the same pass that produces the slice:
+Every successful `clipboard_read` returns `representationId`, where each backend derives the revision in the same pass that produces the slice:
+
+- Semantic read: `<format>:<revision>` (or `<format>#<item>:<revision>` when `item` was passed)
+- Scaled image read (`maxDimension` passed): `image@<maxDimension>:<revision>` (or `image#<item>@<maxDimension>:<revision>`)
+- Raw platform type read (`type` passed): `raw:<base64url(type)>:<revision>` (or `raw#<item>:<base64url(type)>:<revision>`)
 
 | Read path | Revision |
 |:--|:--|
-| `xclip` (X11), `wl-paste` (Wayland) | base64url SHA-256 of the full representation, hashed in Node over the stream the window is cut from (`collectHashedByteWindow`) |
+| `xclip` (X11), `wl-paste` (Wayland) | base64url SHA-256 of the full representation, hashed in Node over the stream the window is cut from (`collectHashedByteWindow` / `collectHashedRawByteWindow`) |
 | PowerShell (Windows) | base64 SHA-256 computed in the helper over the bytes it already holds; `HTML Format` uses the hash its read already returns |
 | JXA (macOS) | `NSPasteboard.changeCount`, sampled before the data access and again after it in the same run |
 
-A caller passes the previous slice's token back as `representationId`; a different current token fails the call with `representation_changed` (`Conflict`) before any bytes or image block leave the handler. A change caught inside one read — the two `changeCount` samples differ, or the two Windows `HTML Format` calls hash differently — fails with the same reason. A clipboard emptied, or no longer holding the format, between slices still fails `format_unavailable`, since presence is checked before identity.
+A caller passes the previous slice's token back as `representationId`; a different current token fails the call with `representation_changed` (`Conflict`) before any bytes or image block leave the handler. A change caught inside one read — the two `changeCount` samples differ, or the two Windows `HTML Format` calls hash differently — fails with the same reason. A clipboard emptied, or no longer holding the format or type, between slices still fails `format_unavailable`, since presence is checked before identity.
 
-- **Why the format and item are in the token.** An `auto` continuation that resolves to a different format, or a continuation that reads another item or the whole clipboard, must conflict even when the bytes are identical.
+- **Why the format, item, `maxDimension`, and `type` are in the token.** An `auto` continuation that resolves to a different format, or a continuation that changes `item`, `maxDimension`, or `type`, must conflict even when the source bytes are identical.
 - **Why hash or `changeCount`, not re-inspection or a platform sequence number.** Re-inspecting sizes misses same-size replacements and adds a race. Windows `GetClipboardSequenceNumber` returns 0 without clipboard access and lags delayed rendering, an `xclip`-owned X11 selection answers `TIMESTAMP` with its payload, and Wayland exposes no generation value. Every hashing path already streams or holds the whole representation on every slice, so hashing adds CPU proportional to the size and no helper call or I/O.
 - **Known false positive.** On macOS a producer that re-publishes identical content still bumps `changeCount`, so the continuation conflicts; restarting at offset 0 recovers.
+
+### Image downscaling: `maxDimension`
+
+`src/services/clipboard/png-scale.ts` downscales clipboard PNGs in Node/Bun via `fast-png` when a caller passes `maxDimension` (longest edge in pixels, integer ≥ 1) on an `image` read (ignored on non-image and raw reads):
+
+- **Pre-decode guards.** `scalePngToMaxDimension()` checks byte length and reads `IHDR` dimensions via `readPngDimensions()` before decoding. Zero-byte buffers pass through untouched with no dimensions; images already within `maxDimension` return original bytes untouched (never enlarges, no notice); buffers over 64 MiB (`MAX_SCALE_SOURCE_BYTES`) or requiring scaling above 64,000,000 pixels (`MAX_SCALE_SOURCE_PIXELS`) throw `content_too_large` with cap-specific recovery hints (`scaleCap: 'source_bytes' | 'source_pixels'`); invalid PNG headers or decode errors throw `format_unavailable`.
+- **Full color-type normalization and premultiplied-alpha box averaging.** Decoded images of any PNG bit depth or color type (1/2/4/8/16-bit grayscale, 8/16-bit gray-alpha and RGB/RGBA, indexed palettes via `convertIndexedToRgb`, with `tRNS` transparency expanded into an explicit alpha channel) normalize to tightly packed 8-bit 1–4 channel buffers. `downscaleBox()` performs area/box averaging, weighting color channels on alpha-bearing images (`channels === 2 | 4`) by `area * alpha` (premultiplied alpha) so transparent edges do not bleed dark fringes into adjacent opaque pixels.
+- **Color-profile preservation.** Verbatim pre-`IDAT` color chunks (`cICP`, `iCCP`, `sRGB`, `cHRM`, `gAMA` — length, type, data, and CRC) are extracted from the source PNG and spliced right after the re-encoded `IHDR` in source order.
+- **Size limit, slicing, and notice.** After scaling, the standard 5 MiB image limit (or `offset`/`limit` slicing) applies to the scaled PNG; if a scaled whole read still exceeds 5 MiB, `content_too_large` (`scaleCap: 'scaled_bytes'`) directs the caller to a smaller `maxDimension` or slicing alongside `maxDimension`. When scaling occurred, `enrichment.notice` reports `Image scaled from W×H to W'×H'`.
+
+### Raw platform type reads: `clipboard_read({ type })`
+
+Passing `type` (an exact identifier from `clipboard_inspect`'s `rawTypes[].type`, with `format` omitted or `"auto"`) reads a representation that does not map to a semantic format (such as `org.chromium.source-url`, `public.vcard`, or Linux `image/jpeg`), returning `format: "raw"` with `type` and `encoding: "utf-8" | "base64"`. Combining `type` with an explicit `format` other than `"auto"` fails validation.
+
+- **Platform safety and exact membership.** Every backend avoids interpolating `type` into shell or script source: macOS rejects NUL bytes in `type` as `format_unavailable`, passes `['--', type, ...]` to `osascript` `run(argv)`, and verifies membership in `src.types`; Windows sends `{ "type": ... }` on stdin JSON, verifies exact case-sensitive membership via `GetFormats($false) -ccontains`, and reads `string`, `byte[]`, `MemoryStream`, or `Stream` (other .NET objects report absent); Linux refuses the five ICCCM selection protocol control targets (`DELETE`, `INSERT_PROPERTY`, `INSERT_SELECTION`, `MULTIPLE`, `SAVE_TARGETS`) with `ValidationError` before spawning any helper and verifies exact membership in `listTypes()`.
+- **Full-payload encoding detection.** `encoding` is `'utf-8'` iff every byte of the full representation is valid UTF-8 with no NUL bytes (zero-byte values included), else `'base64'`, decided before slicing so every slice of a value carries the same encoding. Linux computes SHA-256 and fatal streaming UTF-8/NUL validation in O(1) memory (`collectHashedRawByteWindow`); macOS and Windows validate over the full buffer in-helper before slicing.
+- **Paging and limits.** Raw reads share the 512 KiB read limit (`SIZE_LIMITS.READ_TEXT`). UTF-8 raw slices trim to codepoint boundaries; base64 raw slices are untrimmed raw byte chunks. `representationId` uses `raw:<base64url(type)>:<revision>` (or `raw#<item>:<base64url(type)>:<revision>`), keeping type names collision-free and Markdown-safe.
+
+### Confidential clipboard markers
+
+Password managers mark sensitive clipboard items with platform-specific types. Both read and write paths honor them:
+
+| Platform | Marker | Check |
+|:---|:---|:---|
+| macOS | `org.nspasteboard.ConcealedType` | Presence in `src.types` (checked in the same JXA read call, and in `listTypes()` before writes) |
+| Windows | `ExcludeClipboardContentFromMonitorProcessing` or `CanIncludeInClipboardHistory` | Presence of the exclude marker, or DWORD `0` on `CanIncludeInClipboardHistory` (fail-closed on null, throw, `< 4` bytes, or unrecognized type; non-zero DWORD is not confidential). Checked in the same PowerShell read call via `PS_CHECK_CONFIDENTIAL`; the exclude marker also short-circuits in `listTypes()` |
+| Linux (X11 / Wayland) | `x-kde-passwordManagerHint` | Exact bytes equal UTF-8 `"secret"` in a 64-byte bounded read (fail-closed if listed and unreadable). On write/clear, `capturePrior()` double-lists types (before and after reading prior text) to catch a password manager taking ownership mid-capture; if the post-read listing fails, `previousContent` is omitted without falsely claiming confidentiality |
+
+On `clipboard_read`, confidential content is returned as requested with `enrichment.notice` stating `'The clipboard content was marked confidential by its source.'`. On `clipboard_write` and `clear`, confidential prior text is omitted from `previousContent` and reported in `enrichment.notice` (`'The replaced text was marked confidential by its source and is not returned.'`).
+
+### Pre-write format inventory and loss notices
+
+Before mutating the clipboard, `capturePrior()` calls `ClipboardBackend.listTypes()` — a metadata-only listing that reads no payloads — and classifies the listed identifiers into `previousFormats` (in `FORMAT_PRIORITY` order). It skips reading prior plain text when `'text'` is absent or the listing already proves confidentiality. On Linux (X11 and Wayland/XWayland), the seven ICCCM protocol/metadata targets (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, `SAVE_TARGETS`, `DELETE`, `INSERT_PROPERTY`, `INSERT_SELECTION`) are excluded when deciding whether an empty `previousFormats` still held non-standard user content (`priorHadUnrecognizedTypes`). Zero-byte prior plain text marks `priorTextEmpty` so `clipboard_write` does not warn that user text was lost.
+
+`clipboard_write` returns `previousFormats` on the output schema and composes a single `enrichment.notice` whenever prior text was omitted as confidential, pre-write capture timed out, or the mutation replaced semantic formats or non-standard clipboard types not captured in `previousContent`.
+
+### Call deadlines, cancellation, and hung owners
+
+Clipboard reads and writes talk to whatever desktop application currently owns the selection, which may be frozen or unresponsive.
+
+- **Per-call deadline (`CALL_TIMEOUT_MS = 20_000`).** Every `inspect`, `read`, `readRaw`, `write`, and `clear` runs under a 20 s deadline. `ClipboardService.withCallDeadline()` shares one 20 s budget across multi-step tool flows (such as `clipboard_read`'s `auto` mode inspecting and trying formats in priority order). Deadline expiry surfaces as `clipboard_timeout` (`JsonRpcErrorCode.Timeout`, `retryable: true`); on write/clear timeout it includes any safe captured `previousContent` in error data.
+- **Pre-write sub-budget (`PRE_WRITE_TIMEOUT_MS = 5_000`).** `capturePrior()` reserves at most 5 s of the 20 s call deadline so a hung selection owner cannot block `clipboard_write` or `clear` from replacing it. When only the 5 s sub-budget expires, the mutation proceeds without `previousContent` and reports the timeout in `enrichment.notice`.
+- **Caller cancellation (`ctx.signal`).** Aborts reads, inspects, and pre-write capture immediately, rethrowing `AbortError` (never misclassified as `clipboard_timeout`). During the final write/clear mutation, `ctx.signal` is checked before spawning and not attached to the mutation subprocess itself, so a client disconnect cannot kill a write mid-flight; the mutation remains bounded by the 20 s call deadline.
+- **Child termination and daemon safety (`attachAbortKill`).** On abort or deadline expiry, `attachAbortKill()` sends `SIGTERM` to `child.pid` alone (never a process group), arms an `unref()`'d `SIGKILL` timer after `KILL_GRACE_MS` (200 ms) cleared on `exit`/`close`, destroys open stdio pipes, and detaches its listener on every settlement path so settled background `xclip` and `wl-copy` selection owners are never killed later.
 
 ### Image slices are byte chunks
 
@@ -238,22 +291,30 @@ An image read attaches an `image/png` block to `content[]` only when the respons
 input: z.object({
   format: z.enum(['text', 'html', 'rtf', 'image', 'files', 'auto'])
     .default('auto')
-    .describe('Format to return. "auto" returns the richest format explicitly present on the clipboard (priority: files > image > html > rtf > text), moving on to the next one when a listed format cannot be read. "files" returns the absolute paths of copied files, one per line — paths on the machine this server runs on, which the server never opens. "image" returns base64-encoded PNG with dimensions. "html" returns raw HTML source as copied from a browser. "rtf" returns raw RTF markup. "text" returns plain text. If the requested format is not on the clipboard, the tool returns an error — use "auto" when unsure, or call clipboard_inspect first.'),
+    .describe('Format to return. "auto" returns the richest format explicitly present on the clipboard (priority: files > image > html > rtf > text), moving on to the next one when a listed format cannot be read. "files" returns the absolute paths of copied files, one per line — paths on the machine this server runs on, which the server never opens. "image" returns base64-encoded PNG data, with pixel dimensions whenever the capture carries a readable PNG header. "html" returns raw HTML source as copied from a browser. "rtf" returns raw RTF markup. "text" returns plain text. Omit or leave "auto" when passing type.'),
+  type: z.string().optional()
+    .describe('Exact raw platform type identifier from clipboard_inspect rawTypes[].type (e.g. "org.chromium.source-url", "public.vcard"). Returns format "raw" with encoding "utf-8" or "base64". Cannot be combined with an explicit format other than "auto".'),
+  maxDimension: z.number().int().min(1).optional()
+    .describe('Maximum longest edge in pixels for an "image" read. Downscales larger PNGs preserving aspect ratio and color profile (never enlarges); ignored on non-image and raw reads. Pass the same value on every continuation slice.'),
   item: z.number().int().min(0).optional()
     .describe('0-based index of one clipboard item to read alone, below itemCount. Omit to read the clipboard as a whole; pass the same item with every continuation.'),
   offset: z.number().int().min(0).optional()
     .describe('Byte offset to start the slice at; pass the previous nextOffset to continue.'),
   limit: z.number().int().min(4).optional()
-    .describe('Maximum bytes in this slice, clamped to the format size limit; offset alone reads up to that limit.'),
+    .describe('Maximum bytes in this slice, clamped to the format size limit (512KB text/HTML/RTF/files/raw, 5MB image); offset alone reads up to that limit.'),
   representationId: z.string().optional()
     .describe("The previous slice's representationId; a different current value fails with representation_changed."),
 })
 
 output: z.object({
-  format: z.enum(['text', 'html', 'rtf', 'image', 'files'])
-    .describe('The format actually returned (relevant when input was "auto").'),
+  format: z.enum(['text', 'html', 'rtf', 'image', 'files', 'raw'])
+    .describe('The format actually returned ("raw" when reading by type).'),
+  type: z.string().optional()
+    .describe('Exact platform type identifier read. Present only when format is "raw".'),
+  encoding: z.enum(['utf-8', 'base64']).optional()
+    .describe('Content encoding for a "raw" read: "utf-8" when the full representation is valid UTF-8 with no NUL bytes, else "base64". Present only when format is "raw".'),
   content: z.string()
-    .describe('Clipboard contents. For "files", absolute paths on the machine this server runs on, one per line. For "image", base64-encoded PNG data; a partial image slice is a PNG byte chunk, not a standalone image.'),
+    .describe('Clipboard contents. For "files", absolute paths on the machine this server runs on, one per line. For "image", base64-encoded PNG data; a partial image slice is a PNG byte chunk, not a standalone image. For "raw", UTF-8 text or base64 bytes per encoding.'),
   width: z.number().int().optional()
     .describe('Image width in pixels, when the dimensions could be determined.'),
   height: z.number().int().optional()
@@ -267,36 +328,36 @@ output: z.object({
   nextOffset: z.number().int().optional()
     .describe('Offset to continue from. Absent once complete is true.'),
   representationId: z.string()
-    .describe('Opaque token for the value, format, and item this response was cut from; equal across full and sliced reads of an unchanged value.'),
+    .describe('Opaque token for the value, format, item, maxDimension, or type this response was cut from; equal across full and sliced reads of an unchanged value.'),
   itemCount: z.number().int()
     .describe('Number of items on the clipboard: several are possible on macOS, while Linux and Windows clipboards hold one.'),
 })
 
 enrichment: {
   notice: z.string().optional()
-    .describe('Present when a read with no item drew on a clipboard holding several items (which items it read, and how to read one alone), or when a "files" read left paths out (how many, and why).'),
+    .describe('Present when the clipboard content was marked confidential by its source, when an image was downscaled via maxDimension, when a read with no item drew on a multi-item clipboard, or when a "files" read omitted unlistable paths.'),
 }
 
 errors: [
   {
     reason: 'format_unavailable',
     code: JsonRpcErrorCode.NotFound,
-    when: 'Requested format is not present on the clipboard (or on the requested item), item is at or past the last clipboard item, or the clipboard is empty',
-    recovery: 'Call clipboard_inspect to see available formats and itemCount, then retry with a supported format, "auto", or an item below itemCount.',
+    when: 'Requested format or raw type is not present on the clipboard (or on the requested item), item is at or past the last clipboard item, or the clipboard is empty',
+    recovery: 'Call clipboard_inspect to see available formats, rawTypes, and itemCount, then retry with a supported format, type, "auto", or an item below itemCount.',
   },
   {
     reason: 'content_too_large',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'Clipboard content exceeds size limit (512KB text/HTML/RTF/files, 5MB image) and no offset/limit was given',
-    data: { bytes: number, limit: number, format: string },
-    recovery: 'Retry with offset: 0 and a limit at or under the format size limit, then follow nextOffset until complete is true — or request a smaller format. Image slices are PNG byte chunks, not standalone images: base64-decode each one and concatenate the bytes in offset order.',
+    when: 'Clipboard content exceeds size limit (512KB text/HTML/RTF/files/raw, 5MB image) with no offset/limit, or an image read with maxDimension exceeds the 64 MiB or 64,000,000-pixel scaling source limit',
+    data: { bytes: number, limit?: number, pixels?: number, pixelLimit?: number, format: string },
+    recovery: 'For an image, retry with maxDimension (e.g. 1568) to downscale it into the 5MB limit. Otherwise retry with offset: 0 and a limit at or under the format size limit, then follow nextOffset until complete is true — or request a smaller format. Cap-specific overrides guide recovery when scaling source limits or scaled size are exceeded.',
   },
   {
     reason: 'representation_changed',
     code: JsonRpcErrorCode.Conflict,
-    when: 'representationId was passed and the value being read now has a different one (another application copied, "auto" resolved to a different format, or item differs from the earlier read), or the clipboard changed during this read',
-    data: { requestedFormat?: string, platform?: string },
-    recovery: 'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format or item. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item on every slice.',
+    when: 'representationId was passed and the value being read now has a different one (another application copied, "auto" resolved to a different format, or item/maxDimension/type differs from the earlier read), or the clipboard changed during this read',
+    data: { requestedFormat?: string, requestedType?: string, platform?: string },
+    recovery: 'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format, item, maxDimension, or type. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item, maxDimension, and type on every slice.',
   },
   {
     reason: 'clipboard_unavailable',
@@ -310,7 +371,15 @@ errors: [
     code: JsonRpcErrorCode.SerializationError,
     when: 'Format "auto" inspects the clipboard first, and the platform clipboard helper returned a type listing this server could not read',
     data: { platform: string },  // never the helper output
-    recovery: 'Retry clipboard_read with an explicit format (text, html, rtf, image, or files), which reads without that inspection; if it fails too, copy the content afresh.',
+    recovery: 'Retry clipboard_read with an explicit format (text, html, rtf, image, or files) or raw type, which reads without that inspection; if it fails too, copy the content afresh.',
+  },
+  {
+    reason: 'clipboard_timeout',
+    code: JsonRpcErrorCode.Timeout,
+    retryable: true,
+    when: 'The application owning the clipboard did not respond before the 20-second deadline',
+    data: { platform: string },
+    recovery: 'The application owning the clipboard did not respond in time. Copy the content again from the source application, or replace the clipboard with clipboard_write, then retry.',
   },
 ]
 
@@ -325,7 +394,7 @@ input: z.object({
     .describe('Content to write to the clipboard. Required unless clear: true, which takes no content.'),
   format: z.enum(['text', 'html'])
     .default('text')
-    .describe('Format of the content. "text" writes plain text. "html" writes HTML; on macOS and Windows it also publishes an auto-generated, tag-stripped plain-text fallback that keeps line breaks and separates table cells with tabs, but drops list markers and numbering. On Linux there is no stripped fallback: Wayland also offers the markup under the plain-text types, and X11 hands the same markup to a plain-text request. Ignored when clear is true.'),
+    .describe('Format of the content. "text" writes plain text. "html" writes HTML; on macOS and Windows it also publishes an auto-generated, tag-stripped plain-text fallback that keeps line breaks and separates table cells with tabs, but drops list markers and numbering. On macOS, non-ASCII HTML without a leading UTF-8 BOM or opening UTF-8 <meta> tag is prefixed with <meta charset="utf-8">, so an html read-back can carry that prefix. On Linux there is no stripped fallback: Wayland also offers the markup under the plain-text types, and X11 hands the same markup to a plain-text request. Ignored when clear is true.'),
   clear: z.boolean()
     .default(false)
     .describe('Set true to clear the clipboard instead of writing. Cannot be combined with content.'),
@@ -340,8 +409,15 @@ output: z.object({
   cleared: z.boolean().optional()
     .describe('True when this call cleared the clipboard instead of writing content.'),
   previousContent: z.string().optional()
-    .describe('Plain-text content on the clipboard before this write or clear, if any and within size limits.'),
+    .describe('Plain-text content on the clipboard before this write or clear, if any and within size limits. Absent if empty, no text, marked confidential by its source, over the read limit, or pre-write capture timed out.'),
+  previousFormats: z.array(z.enum(['text', 'html', 'rtf', 'image', 'files'])).optional()
+    .describe('Semantic formats present on the clipboard immediately before this write or clear, in priority order (text, rtf, html, image, files). Empty when no recognized format was present; absent if prior types could not be listed.'),
 })
+
+enrichment: {
+  notice: z.string().optional()
+    .describe('Present when prior text was marked confidential and omitted, when prior contents could not be read before the pre-write deadline, or when the write or clear replaced formats or non-standard clipboard types not captured in previousContent.'),
+}
 
 errors: [
   {
@@ -356,6 +432,14 @@ errors: [
     code: JsonRpcErrorCode.ServiceUnavailable,
     when: 'The platform clipboard helper is missing from PATH, or it cannot reach the desktop session (no display or compositor)',
     recovery: 'Install the clipboard helper (Linux X11: apt install xclip, plus xsel for clear; Wayland: apt install wl-clipboard; Windows: PowerShell 5.1+), or run the server inside the desktop session so DISPLAY or WAYLAND_DISPLAY names a live display, then retry.',
+  },
+  {
+    reason: 'clipboard_timeout',
+    code: JsonRpcErrorCode.Timeout,
+    retryable: true,
+    when: 'Writing to or clearing the clipboard did not complete before the 20-second deadline',
+    data: { platform: string, previousContent?: string },
+    recovery: 'The clipboard did not respond in time and may be empty or partly written. Copy the content again from the source application, or replace the clipboard with clipboard_write, then retry.',
   },
 ]
 
@@ -382,7 +466,7 @@ output: z.object({
     measurementFailed: z.boolean().optional().describe(
       'True when the platform listed this type but its data was nil, null, or failed to read; its format is not available.'
     ),
-  })).describe('Every type the platform lists, including translations it can supply, with byte sizes where measured.'),
+  })).describe('Every type the platform lists, including translations it can supply, with byte sizes where measured. Pass a readable entry\'s type to clipboard_read({ type }) to read its raw representation directly (Linux refuses five ICCCM control targets; Windows reads string, byte-array, and stream formats only).'),
 })
 
 errors: [
@@ -398,6 +482,14 @@ errors: [
     when: 'The platform clipboard helper is missing from PATH, or it cannot reach the desktop session (no display or compositor)',
     recovery: 'Install the clipboard helper (Linux X11: apt install xclip; Wayland: apt install wl-clipboard; Windows: PowerShell 5.1+), or run the server inside the desktop session so DISPLAY or WAYLAND_DISPLAY names a live display, then retry.',
   },
+  {
+    reason: 'clipboard_timeout',
+    code: JsonRpcErrorCode.Timeout,
+    retryable: true,
+    when: 'The application owning the clipboard did not respond before the 20-second deadline',
+    data: { platform: string },
+    recovery: 'The application owning the clipboard did not respond in time. Copy the content again from the source application, or replace the clipboard with clipboard_write, then retry.',
+  },
 ]
 
 annotations: { readOnlyHint: true, openWorldHint: false }
@@ -409,8 +501,8 @@ Each tool's `format()` function must render all fields from the output schema �
 
 | Tool | `format()` must include |
 |:-----|:------------------------|
-| `clipboard_read` | `format`, `byteSize` of `totalByteSize`, `complete`, `nextOffset` when present, `representationId`, `itemCount`, and full `content` (fenced) — except for a whole or empty image, which renders a note instead; `width`/`height` when present |
-| `clipboard_write` | `format` and `byteSize` of what was written |
+| `clipboard_read` | `format`, `type` and `encoding` when `format === "raw"`, `byteSize` of `totalByteSize`, `complete`, `nextOffset` when present, `representationId`, `itemCount`, `width`/`height` when present, and full `content` (fenced) — except for a whole or empty image, which renders a note instead; partial image and base64 raw slices include their byte range and chunk-reassembly note |
+| `clipboard_write` | `cleared` when true, `format` (or `none`), `byteSize`, `previousFormats` when present, and fenced `previousContent` when present |
 | `clipboard_inspect` | `primaryFormat`, `availableFormats` list, `itemCount`, `rawTypes` table (type as an inline code span with `\|` escaped, bytes per row; `unknown` when unsized, plus a `measurementFailed` note when the read failed). When any type name holds CR, LF, NUL, or a backslash before `\|` (which GFM parsers split differently), no table cell can carry it, so the listing renders as a fenced JSON block of the same entries |
 
 `clipboard_read` for images: a whole image rides `content[]` as an `image/png` block, so `format()` renders the dimensions and byte size, not the raw base64 (which would be unreadable as markdown and duplicate the block). A partial image slice has no block — it is a PNG byte chunk, not a decodable image — so `format()` renders its byte range, its base64 in a fenced block identical to `structuredContent.content`, and the instruction to base64-decode each chunk separately and concatenate the bytes in offset order.
@@ -430,22 +522,24 @@ The server shells out to platform-specific clipboard tools (`osascript`, `xclip`
 | `clipboard_write` content → subprocess | Content with shell metacharacters could escape | Use `child_process.spawn` with `shell: false`; every payload travels on stdin, never in argv. |
 | JXA scripts via `osascript` (macOS) | String interpolation into JXA could allow code execution | One static writer script (`JXA_WRITE`); the payload is a stdin JSON envelope of base64 fields, parsed as data. |
 | PowerShell commands (Windows) | Script injection via clipboard content | One static writer script (`PS_WRITE`); the payload is a stdin JSON envelope of base64 fields, parsed with `ConvertFrom-Json`. |
-| `xclip`/`wl-paste` arguments (Linux) | Flag injection via content | Content goes to stdin; MIME types for `-t` flag come from validated enums, not user input. |
-| Clipboard READ content | Malicious clipboard content could be crafted to inject into downstream processing | Not our problem — the server faithfully returns what's on the clipboard. But: never use read content in subsequent shell commands internally without sanitization (defense in depth). |
+| `xclip`/`wl-paste` arguments (Linux) | Flag injection or side-effect targets | Content goes to stdin; semantic `-t` targets come from validated enums; raw `type` reads refuse the 5 ICCCM control targets (`DELETE`, `INSERT_PROPERTY`, `INSERT_SELECTION`, `MULTIPLE`, `SAVE_TARGETS`) before any spawn and require exact membership in `listTypes()`. |
+| `clipboard_read` raw `type` (macOS / Windows) | Script or argv injection via arbitrary type names | macOS rejects NUL bytes in `type` as `format_unavailable` and passes `['--', type, ...]` to `osascript` `run(argv)`. Windows passes `{ "type": ... }` on stdin JSON and checks exact case-sensitive membership via `GetFormats($false) -ccontains`. |
+| Clipboard READ content | Malicious clipboard content could be crafted to inject into downstream processing | Not our problem — the server faithfully returns what's on the clipboard. Never use read content in subsequent shell commands internally without sanitization, and keep HTML/metadata parsers strictly linear-time (`html-to-text.ts`, `prepareMacosHtml`, `hasTargetNotAvailable`). |
 
-### Size limits
+### Size limits, scaling caps, and deadlines
 
-LLM context windows make large clipboard data impractical. 1MB of text is ~250K tokens — already most of a context window. Limits are intentionally tight:
+LLM context windows make large clipboard data impractical. 1MB of text is ~250K tokens — already most of a context window. Limits, scaling caps, and call deadlines are intentionally tight:
 
 | Concern | Limit | Rationale |
 |:--------|:------|:----------|
-| Text read | 512KB | ~128K tokens. Generous for any reasonable clipboard text. |
-| HTML/RTF/files read | 512KB | Same rationale. |
+| Text / HTML / RTF / files / raw read | 512KB | ~128K tokens. Generous for any reasonable clipboard text or raw metadata representation. |
 | Image read (base64 PNG) | 5MB raw (→ ~6.7MB base64) | Multimodal models handle images natively; base64 is a transport encoding, not token-counted. Still — 5MB PNG is a large screenshot. |
+| Image scaling source (`maxDimension`) | 64 MiB and 64,000,000 pixels | Checked against byte length and `IHDR` before decoding so scaling memory and CPU stay bounded. |
 | Write content | 1MB | Writing large content to clipboard is valid (it goes to the system, not the LLM). Slightly higher than read limit. |
+| Per-call deadline / pre-write capture | 20 s total / 5 s pre-write | Bounds waits on hung selection owners; `attachAbortKill()` terminates only `child.pid` with a 200 ms `SIGKILL` grace and never kills settled background owners. |
 | Inspect (type listing) | No limit | Just metadata — always small. |
 
-When a limit is exceeded, return `content_too_large` error with `{ bytes: number, limit: number, format: string }` — the agent knows the content exists and how large it is, and can decide whether to request a different format or skip.
+When a size or scaling cap is exceeded, return `content_too_large` with `{ bytes, limit?, pixels?, pixelLimit?, format }` and a cap-specific recovery hint so the agent can downscale with `maxDimension`, read slices, or pick another format. Confidential markers (`org.nspasteboard.ConcealedType`, `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` = 0, `x-kde-passwordManagerHint` = `"secret"`) prevent sensitive text from leaking through `clipboard_write`'s `previousContent` and flag confidential reads in `enrichment.notice`.
 
 ### Platform isolation
 
@@ -463,9 +557,9 @@ Every tool gets a test file. Backend adapters are mocked — no actual clipboard
 
 | Tool | Happy paths | Error paths | Edge cases |
 |:-----|:-----------|:------------|:-----------|
-| `clipboard_inspect` | Text on clipboard → returns types + sizes | Empty clipboard → `primaryFormat: "empty"`; helper missing or display unreachable → `clipboard_unavailable` | Multiple rich types simultaneously (HTML + text + image from browser copy) |
-| `clipboard_read` | Read text, HTML, RTF, image, files independently; `item` reads one item of several | Format not present → `format_unavailable` error; clipboard tool missing or display unreachable → `clipboard_unavailable`; `auto` on empty clipboard → `format_unavailable`; `auto` over an unreadable type listing → `inspect_unreadable`; a stale `representationId`, or a change during the read → `representation_changed` | `auto` with only text; `auto` with image; zero-byte representation → empty success (no image block for a zero-byte image); partial image slices → no image block, base64 and byte range in the text, chunks reassemble byte for byte; same-size replacement between slices; `auto` resolving to another format mid-read; unicode/emoji round-trip; very large content near size cap |
-| `clipboard_write` | Write text, verify via read; on macOS and Windows, write HTML and verify both representations; on Linux, verify `text/html` and what plain-text requests receive | Clipboard tool missing or display unreachable → `clipboard_unavailable`; content at 1MB+1 → `content_too_large` | Unicode, emoji, HTML with special chars (`<script>`, `&amp;`), empty string, very large content; X11 write resolves while the forked `xclip` keeps serving |
+| `clipboard_inspect` | Text on clipboard → returns types + sizes | Empty clipboard → `primaryFormat: "empty"`; helper missing or display unreachable → `clipboard_unavailable`; hung owner → `clipboard_timeout` | Multiple rich types simultaneously (HTML + text + image from browser copy) |
+| `clipboard_read` | Read text, HTML, RTF, image, files, and raw `type` independently; `maxDimension` PNG downscaling; `item` reads one item of several | Format or raw type not present → `format_unavailable`; `type` combined with explicit format → `ValidationError`; clipboard tool missing or display unreachable → `clipboard_unavailable`; `auto` on empty clipboard → `format_unavailable`; `auto` over an unreadable type listing → `inspect_unreadable`; stale `representationId` or mid-read change → `representation_changed`; hung owner → `clipboard_timeout` | `auto` with only text; `auto` with image; zero-byte representation → empty success (no image block for zero-byte image); `maxDimension` passthrough, downscale notice, and 64 MiB / 64 MP / scaled-5MB caps; raw UTF-8 vs base64 encoding across slices; confidential notice; partial image and base64 raw slices; same-size replacement between slices; `auto` resolving to another format mid-read; unicode/emoji round-trip; very large content near size cap |
+| `clipboard_write` | Write text, verify via read; on macOS and Windows, write HTML and verify both representations (and macOS `<meta charset="utf-8">` prefix on non-ASCII HTML); on Linux, verify `text/html` and what plain-text requests receive; `previousFormats` and loss notices | Clipboard tool missing or display unreachable → `clipboard_unavailable`; content at 1MB+1 → `content_too_large`; hung owner on write/clear → `clipboard_timeout` (with `previousContent` if captured) | Unicode, emoji, HTML with special chars (`<script>`, `&amp;`, named character references), empty string, very large content; confidential prior text omitted with notice; 5 s pre-write timeout allows write/clear to proceed with timeout notice; X11 write resolves while the forked `xclip` keeps serving |
 
 `tests/tools/native-outcomes.test.ts` runs the three tools through `runToolContract` over the real service and backends, faking only `spawn` with modeled helpers that print the verbatim diagnostics of both `wl-clipboard` and both `xclip` generations.
 
@@ -475,12 +569,12 @@ Each backend gets its own test suite verifying the adapter contract:
 
 | Backend | Tests |
 |:--------|:------|
-| `MacosBackend` | JXA type listing (nil data → `measurementFailed`), JXA text/HTML/RTF/image read with both `changeCount` samples, `files` reads of each item's `public.file-url` (item selection, left-out paths, no listable path), the flat-RTFD fallback, stdin-fed writer (constant argv, envelope on stdin, failed set → error); `macos-native.test.ts` (darwin only) runs the real scripts through `osascript` — see below |
-| `LinuxX11Backend` | `xclip` text round-trip, MIME type listing via `-t TARGETS`, presence decided from `TARGETS`, HTML/image/`text/uri-list` read via `-t` (`uri-list.test.ts` covers the parser), SHA-256 revision over the streamed representation, every `xclip`/`xsel` diagnostic classified (0.13 and git spellings), write settling on the foreground exit, missing `xclip`/`xsel` detection |
-| `LinuxWaylandBackend` | `wl-paste`/`wl-copy` text round-trip, `--list-types`, `--no-newline` on every payload read and measurement, HTML/image/`text/uri-list` read, SHA-256 revision over the streamed representation, every `wl-paste`/`wl-copy` diagnostic classified (≤ 2.1 and ≥ 2.2 spellings), missing `wl-paste`/`wl-copy` detection |
-| `WindowsBackend` | PowerShell text read (skipping a listed format that yields no string), .NET Clipboard format listing (null/throwing `GetData` and non-string text/RTF data → `measurementFailed`, non-byte objects unsized), stdin-fed writer (constant argv, CF_HTML `MemoryStream`, `UnicodeText` fallback), CF_HTML fragment reads through a modeled helper (one- and two-call paths, changed clipboard → `representation_changed`, malformed header, headerless payload), in-helper SHA-256 revision over the full representation on every sliced read, image read (a decodable `PNG` before `GetImage()`, decoded dimensions, zero-length `PNG`), `GetFileDropList()` reads (left-out paths, no listable path), PowerShell not available detection. `cf-html.test.ts` proves the CF_HTML grammar with byte-offset tests; the generated PowerShell is asserted on, never run by the suite — native Windows clipboard behavior is not exercised |
+| `MacosBackend` | JXA `listTypes` and type listing (nil data → `measurementFailed`), JXA text/HTML/RTF/image/raw reads with `changeCount` and `org.nspasteboard.ConcealedType` detection, `files` reads of each item's `public.file-url` (item selection, left-out paths, no listable path), the flat-RTFD fallback, `prepareMacosHtml` (`<meta charset="utf-8">` prefix, BOM and existing `<meta>` exemptions), stdin-fed writer (constant argv, envelope on stdin, failed set → error), abort/timeout child kill; `macos-native.test.ts` (darwin only) runs the real scripts through `osascript` — see below |
+| `LinuxX11Backend` | `xclip` text round-trip, MIME type listing via `-t TARGETS`, `listTypes`, presence decided from `TARGETS`, HTML/image/`text/uri-list`/raw read via `-t` (5 refused ICCCM targets, streaming UTF-8/no-NUL detection, `uri-list.test.ts` covers the parser), `x-kde-passwordManagerHint` secret check, SHA-256 revision over the streamed representation, every `xclip`/`xsel` diagnostic classified (0.13 and git spellings), write settling on the foreground exit and settled owner surviving abort cleanup, missing `xclip`/`xsel` detection |
+| `LinuxWaylandBackend` | `wl-paste`/`wl-copy` text round-trip, `--list-types`, `listTypes`, `--no-newline` on every payload read and measurement, HTML/image/`text/uri-list`/raw read (5 refused ICCCM targets, streaming UTF-8/no-NUL detection), `x-kde-passwordManagerHint` secret check, SHA-256 revision over the streamed representation, every `wl-paste`/`wl-copy` diagnostic classified (≤ 2.1 and ≥ 2.2 spellings), detached write settling and daemon safety, missing `wl-paste`/`wl-copy` detection |
+| `WindowsBackend` | PowerShell `listTypes`, text read (skipping a listed format that yields no string), .NET Clipboard format listing (null/throwing `GetData` and non-string text/RTF data → `measurementFailed`, non-byte objects unsized), stdin-fed writer (constant argv, CF_HTML `MemoryStream`, `UnicodeText` fallback), raw-type read (stdin JSON, `-ccontains`, `string`/`byte[]`/`Stream`, strict UTF-8/no-NUL), Windows confidential markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`), CF_HTML fragment reads through a modeled helper (one- and two-call paths, changed clipboard → `representation_changed`, malformed header, headerless payload), in-helper SHA-256 revision over the full representation on every sliced read, image read (a decodable `PNG` before `GetImage()`, decoded dimensions, zero-length `PNG`), `GetFileDropList()` reads (left-out paths, no listable path), PowerShell not available detection. `cf-html.test.ts` proves the CF_HTML grammar with byte-offset tests; the generated PowerShell is asserted on, never run by the suite — native Windows clipboard behavior is not exercised |
 
-`html-to-text.test.ts` pins the HTML write fallback's `innerText` line-break, tokenizer, and reference-decoding rules, and its linear cost.
+`html-to-text.test.ts` pins the HTML write fallback's `innerText` line-break, tokenizer, and WHATWG named/numeric reference-decoding rules, and its linear cost. `png-scale.test.ts` pins `scalePngToMaxDimension()`: pre-decode byte/pixel caps, passthrough on within-bound and zero-byte inputs, all PNG color types and bit depths (including palette and `tRNS`), premultiplied-alpha box averaging, and verbatim pre-`IDAT` color chunk preservation.
 
 Most backend tests mock `child_process.spawn` — they verify the commands, arguments, and stdin constructed, not that the actual clipboard works. A mocked `spawn` cannot see an argv-size failure (`E2BIG`), a helper's format sniffing, or a runtime error inside a generated script, so `tests/services/clipboard/macos-native.test.ts` (skipped off darwin) runs `MacosBackend` against the real `osascript`: its `spawn` passes through after rewriting the script's single `$.NSPasteboard.generalPasteboard` to a uniquely named private pasteboard, refuses `pbcopy`/`pbpaste`, and checks the general pasteboard's `changeCount` is unchanged afterwards. It covers 1 MiB HTML and text writes, RTF/EPS-header text writes, byte-exact round-trips, reads below/at/past the end, absent types, declared types with nil data, BOM-led and UTF-16 text and HTML, zero-length and undecodable images (through `clipboard_inspect` and `clipboard_read` as well as the backend), and the `changeCount` revision — stable across whole, sliced, and past-the-end reads, moved by a same-size rewrite, and a rewrite spliced into the script between its two samples failing `representation_changed` for every format.
 
@@ -540,7 +634,10 @@ Not all formats are available on all platforms:
 | HTML read/write | Yes (JXA) | Yes (`text/html` MIME) | Yes (.NET) |
 | HTML plain-text fallback on write | Yes | No — plain-text requests can receive the HTML markup itself | Yes |
 | RTF read | Yes (JXA: `public.rtf`, else converted flat RTFD) | Partial (if app sets `text/rtf`) | Yes (.NET) |
-| Image read (PNG) | Yes (JXA, TIFF→PNG) | Yes (`image/png` MIME) | Yes (.NET: registered `PNG`, else Bitmap→PNG) |
+| Image read (PNG) | Yes (JXA, TIFF→PNG) | Yes (`image/png` MIME; other offered image types readable via `type`) | Yes (.NET: registered `PNG`, else Bitmap→PNG) |
+| Image downscaling (`maxDimension`) | Yes (Node/Bun `fast-png`, 64 MiB / 64 MP caps) | Yes (Node/Bun `fast-png`, 64 MiB / 64 MP caps) | Yes (Node/Bun `fast-png`, 64 MiB / 64 MP caps) |
+| Raw type read (`type`) | Yes (JXA `run(argv)`, NUL rejected) | Yes (5 ICCCM control targets refused) | Yes (stdin JSON, `string`/`byte[]`/`Stream`) |
+| Confidential markers | Yes (`org.nspasteboard.ConcealedType`) | Yes (`x-kde-passwordManagerHint` = `"secret"`) | Yes (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0) |
 | Files read (paths) | Yes (`public.file-url`) | Yes (`text/uri-list`) | Yes (FileDrop list) |
 | Items per clipboard | Several | One | One |
 | Type inspection | Yes (`pb.types`) | Yes (`TARGETS` / `--list-types`) | Yes (`.GetFormats()`) |
@@ -563,7 +660,7 @@ When a requested format is not on the clipboard, `clipboard_read` returns `forma
 - **RTF write not supported at v1.** RTF output is available for read, but writing RTF requires generating valid RTF markup — deferred until there's demand.
 - **Linux byte sizes require full read.** `xclip`/`wl-paste` don't report sizes without reading content. For `inspect`, the backend reads each type to measure — adds latency for large items.
 - **Linux clipboard owned by a helper process.** On Wayland and X11, clipboard content is served by the process that copied it — when that process exits, the clipboard empties. `wl-copy` and `xclip -i` each fork a background owner that keeps serving the selection until another client takes it. `clipboard_write` spawns `wl-copy` detached (`detached: true`, then `unref()`), so the background `wl-copy` runs in its own session and keeps serving after the server exits — normally or by `SIGKILL`. Both write paths resolve on the foreground process's exit, not on `close`: the forked owner inherits the stdio pipes, so `close` would wait until another client took the selection.
-- **JXA subprocess latency (macOS).** Inspection, every read, and every write spawn one `osascript` process each, measured at ~60–80 ms median (a 1 MiB write included). `clipboard_write` reads the prior text before writing, and `auto` inspects before reading.
+- **JXA subprocess latency (macOS).** Inspection, every read, and every write spawn one `osascript` process each, measured at ~60–80 ms median (a 1 MiB write included). `clipboard_write` lists raw types via `listTypes()` (reading prior text only when text is listed and not marked confidential), and `auto` inspects before reading.
 - **Translated types (macOS).** `pb.types` also lists types AppKit can translate to (e.g., TIFF from PNG); inspection sizes each one from its actual data, and a listed type with nil data never makes its format available.
 - **Undecodable images.** An image representation with bytes that no decoder accepts (data `NSBitmapImageRep` cannot read on macOS, or a `PNG` format `System.Drawing` cannot decode on Windows) is listed with its size, so `clipboard_inspect` reports `image`, but an explicit `image` read of it fails `format_unavailable` unless another image representation decodes; `auto` moves on to the next listed format instead. Telling the two apart at inspection time would mean decoding every image.
 - **Undecodable flat RTFD (macOS).** A `com.apple.flat-rtfd` that `NSAttributedString` cannot read (nil, or an `NSDeserializeException` for a malformed package) is listed as `rtf`, but an `rtf` read of it fails `format_unavailable` unless a `public.rtf` is also present; `auto` moves on. Converting at inspection time would mean decoding every RTFD.
