@@ -76,6 +76,7 @@ await createApp({
   title: 'clipboard-mcp-server',
   // Each call reads the live OS clipboard; no handler requires a session.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions: buildInstructions(!readOnly),
   tools: [clipboardInspect, clipboardRead, writeTool],
   resources: [],
