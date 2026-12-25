@@ -591,8 +591,8 @@ describe('htmlToPlainText', () => {
       expect(htmlToPlainText('<p>AT&T</p>')).toBe('AT&T');
     });
 
-    it('passes an unknown named entity through unchanged', () => {
-      expect(htmlToPlainText('<p>&notanentity; &copy;</p>')).toBe('&notanentity; &copy;');
+    it('passes a non-prefix unknown named entity through unchanged', () => {
+      expect(htmlToPlainText('<p>&unknownref;</p>')).toBe('&unknownref;');
     });
 
     it('decodes named entities nested several levels deep', () => {
@@ -674,11 +674,108 @@ describe('htmlToPlainText — numeric character references (#25)', () => {
     expect(htmlToPlainText('&amp; &lt; &gt; &quot; &#39; &nbsp;')).toBe('& < > " \'');
   });
 
+  it('passes NUL numeric references through unchanged', () => {
+    expect(htmlToPlainText('<p>&#0; &#x0; &#x00;</p>')).toBe('&#0; &#x0; &#x00;');
+  });
+
+  it('decodes numeric references with leading zeros and keeps unterminated ones before another reference literal', () => {
+    expect(htmlToPlainText('<p>&#00000000000000000065; &#x00000000000000000042;</p>')).toBe('A B');
+    expect(htmlToPlainText('<p>&#12&amp; &#&amp; &#x&amp;</p>')).toBe('&#12& &#& &#x&');
+  });
+
   it('still removes script content before decoding references in it', () => {
     const html = '<p>&#65;</p><script>var s = "&#66;";</script><p>&#67;</p>';
     const result = htmlToPlainText(html);
     expect(result).toBe('A\n\nC');
     expect(result).not.toContain('B');
+  });
+});
+
+describe('htmlToPlainText — named character references (#61)', () => {
+  it('decodes the issue repro and common typographic named references', () => {
+    expect(htmlToPlainText('<p>Caf&eacute; &mdash; it&rsquo;s &copy; 2026 &middot; x</p>')).toBe(
+      'Café — it’s © 2026 · x',
+    );
+    expect(
+      htmlToPlainText(
+        '<p>&ldquo;Hello&rdquo; &ndash; &hellip; &euro;10 &pound;5 &trade; &reg; &rarr; &apos;ok&apos;</p>',
+      ),
+    ).toBe("“Hello” – … €10 £5 ™ ® → 'ok'");
+  });
+
+  it('decodes uppercase legacy spellings and enforces case sensitivity', () => {
+    expect(htmlToPlainText('&AMP; &LT; &GT; &QUOT;')).toBe('& < > "');
+    expect(htmlToPlainText('&AMP &LT &GT &QUOT')).toBe('& < > "');
+    expect(htmlToPlainText('&Copy; &NBSP; &Eacute; &eacute;')).toBe('&Copy; &NBSP; É é');
+    expect(htmlToPlainText('&AElig; &aelig; &Ouml; &ouml; &Prime; &prime;')).toBe('Æ æ Ö ö ″ ′');
+  });
+
+  it('emits both code points for multi-codepoint references and surrogate pairs for astral ones', () => {
+    const notEqualTilde = htmlToPlainText('<p>&NotEqualTilde;</p>');
+    expect(notEqualTilde).toBe('\u2242\u0338');
+    expect([...notEqualTilde].map((ch) => ch.codePointAt(0))).toEqual([0x2242, 0x0338]);
+
+    const thickSpacePre = htmlToPlainText('<pre>a&ThickSpace;b</pre>');
+    expect(thickSpacePre).toBe('a\u205f\u200ab');
+    expect([...thickSpacePre.slice(1, -1)].map((ch) => ch.codePointAt(0))).toEqual([
+      0x205f, 0x200a,
+    ]);
+    expect(htmlToPlainText('<p>a&ThickSpace;b</p>')).toBe('a b');
+
+    expect(htmlToPlainText('<p>&fjlig; &nvlt;</p>')).toBe('fj \u003c\u20d2');
+
+    const astral = htmlToPlainText('<p>&Aopf; &copf;</p>');
+    expect(astral).toBe('\u{1d538} \u{1d554}');
+    expect(astral.codePointAt(0)).toBe(0x1d538);
+
+    expect(htmlToPlainText('<p>&CounterClockwiseContourIntegral;</p>')).toBe('\u2233');
+  });
+
+  it('follows data-state legacy no-semicolon and longest-match rules', () => {
+    expect(htmlToPlainText('&copy 2026')).toBe('© 2026');
+    expect(htmlToPlainText('&copyx')).toBe('©x');
+    expect(htmlToPlainText('&copy')).toBe('©');
+    expect(htmlToPlainText('&not')).toBe('¬');
+    expect(htmlToPlainText('&notit')).toBe('¬it');
+    expect(htmlToPlainText('&unknown')).toBe('&unknown');
+    expect(htmlToPlainText('&notin;')).toBe('∉');
+    expect(htmlToPlainText('&notit;')).toBe('¬it;');
+    expect(htmlToPlainText('<p>&notanentity; &copy;</p>')).toBe('¬anentity; ©');
+    expect(htmlToPlainText('&notin; followed by trailing text')).toBe(
+      '∉ followed by trailing text',
+    );
+    expect(htmlToPlainText('&notit; followed by trailing text')).toBe(
+      '¬it; followed by trailing text',
+    );
+    expect(htmlToPlainText('&mdash &rsquo &euro &apos')).toBe('&mdash &rsquo &euro &apos');
+    expect(htmlToPlainText('&unknownref; &foo; &; &123;')).toBe('&unknownref; &foo; &; &123;');
+  });
+
+  it('decodes named references in a single pass', () => {
+    expect(htmlToPlainText('&amp;lt; &amp;copy; &AMP;eacute; &ampnot; &amp;not;')).toBe(
+      '&lt; &copy; &eacute; &not; &not;',
+    );
+  });
+
+  it('collapses &nbsp; outside <pre> and preserves U+00A0 inside <pre>', () => {
+    expect(htmlToPlainText('<p>a&nbsp;b</p>')).toBe('a b');
+    expect(htmlToPlainText('<p>&nbsp;a&nbsp;&nbsp;b&nbsp;</p>')).toBe('a b');
+    expect(htmlToPlainText('<p>a&nbsp b</p>')).toBe('a b');
+    expect(htmlToPlainText('<pre>a&nbsp;b</pre>')).toBe('a\u00a0b');
+    expect(htmlToPlainText('<pre>a&nbsp b</pre>')).toBe('a\u00a0 b');
+    expect(htmlToPlainText('<pre>a&#160;b</pre>')).toBe('a\u00a0b');
+  });
+
+  it('handles adjacent references, repeated ampersands, deep nesting, and verbatim elements', () => {
+    expect(htmlToPlainText('&laquo;&eacute;&mdash;&copy;&raquo;')).toBe('«é—©»');
+    expect(htmlToPlainText('&&amp; &&&copy;')).toBe('&& &&©');
+    expect(
+      htmlToPlainText(
+        '<div><section><blockquote><p>&ldquo;Caf&eacute; &mdash; &#8364;5 &amp; &copy; 2026&rdquo;</p></blockquote></section></div>',
+      ),
+    ).toBe('“Café — €5 & © 2026”');
+    expect(htmlToPlainText('<xmp>&eacute; &copy;</xmp>')).toBe('&eacute; &copy;');
+    expect(htmlToPlainText('<script>&eacute;</script><p>&copy;</p>')).toBe('©');
   });
 });
 
@@ -736,6 +833,22 @@ describe('htmlToPlainText CPU cost', { timeout: 0 }, () => {
     ['table cells throughout', (size: number) => fill('<tr><td> a <td>b ', size)],
     ['nested tables', (size: number) => fill('<table><tr><td>', size)],
     ['references and stray openers in text', (size: number) => fill('&amp;&#169; a < b ', size)],
+    ['ampersands with no closer', (size: number) => '&'.repeat(size)],
+    ['unterminated legacy reference runs', (size: number) => fill('&not', size)],
+    ['a long unrecognized reference name', (size: number) => `&${'a'.repeat(size)}`],
+    [
+      'long unrecognized reference names throughout',
+      (size: number) => fill(`&${'a'.repeat(40)}`, size),
+    ],
+    [
+      'long-class prefix runs with no closer',
+      (size: number) => fill(`&CounterClockwise${'a'.repeat(40)}`, size),
+    ],
+    ['unrecognized named references throughout', (size: number) => fill('&unknownref;', size)],
+    [
+      'long legacy reference line ending in a break',
+      (size: number) => `${fill('&copy ', size)}\ny`,
+    ],
     ['processing-instruction openers with no closer', (size: number) => fill('<?', size)],
     ['declaration openers with no closer', (size: number) => fill('<!x', size)],
     ['malformed end-tag openers with no closer', (size: number) => fill('</ ', size)],

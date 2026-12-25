@@ -6,35 +6,109 @@
  * @module services/clipboard/html-to-text
  */
 
-const NAMED_REFERENCES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  nbsp: ' ',
-};
+import { DecodingMode, HtmlEntityDecoder } from 'entities';
+
+const CHAR_AMP = 38; // '&'
+const CHAR_HASH = 35; // '#'
+const CHAR_SEMI = 59; // ';'
 
 /**
- * Decode common named, decimal (`&#169;`), and hexadecimal (`&#xA9;`, `&#XA9;`)
- * references in one pass. `String.fromCodePoint` emits the correct surrogate pair for
- * astral code points. A reference outside the Unicode range, or one naming a
- * lone surrogate or NUL — none of which have a standalone text representation —
- * passes through as written rather than throwing.
+ * Reusable decoder for WHATWG HTML Standard named character references (2,231
+ * entries, case-sensitive, longest-match, multi-codepoint, and data-state
+ * legacy no-semicolon rules). `HtmlEntityDecoder` emits UTF-16 code units via
+ * its callback (one per BMP character, two for astral surrogate pairs or
+ * two-code-point expansions such as `&NotEqualTilde;` and `&ThickSpace;`).
+ * `decodeReferences` is synchronous and non-reentrant, so one module instance
+ * avoids per-run buffer allocation.
+ */
+let namedReplacement = '';
+const namedEntityDecoder = new HtmlEntityDecoder((codeUnit) => {
+  namedReplacement += String.fromCharCode(codeUnit);
+});
+
+/** Value of an ASCII hexadecimal digit, or -1 for any other code unit. */
+function hexDigitValue(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  const lower = code | 0x20;
+  if (lower >= 97 && lower <= 102) return lower - 87;
+  return -1;
+}
+
+/**
+ * Decode WHATWG HTML Standard named character references and semicolon-terminated
+ * decimal (`&#169;`) and hexadecimal (`&#xA9;`, `&#XA9;`) numeric references in
+ * one O(n) pass. `String.fromCodePoint` emits the surrogate pair for astral
+ * numeric code points; a numeric reference naming NUL, a lone surrogate, a value
+ * above U+10FFFF, or one lacking a terminating semicolon passes through as written.
  */
 function decodeReferences(text: string): string {
-  return text.replace(
-    /&(?:#(x[0-9a-f]+|[0-9]+)|(amp|lt|gt|quot|nbsp));/gi,
-    (reference, digits: string | undefined, name: string | undefined) => {
-      if (digits === undefined) return NAMED_REFERENCES[name ?? ''] ?? reference;
-      const codePoint =
-        digits[0] === 'x' || digits[0] === 'X'
-          ? Number.parseInt(digits.slice(1), 16)
-          : Number.parseInt(digits, 10);
-      if (codePoint <= 0 || codePoint > 0x10ffff) return reference;
-      if (codePoint >= 0xd800 && codePoint <= 0xdfff) return reference;
-      return String.fromCodePoint(codePoint);
-    },
-  );
+  let amp = text.indexOf('&');
+  if (amp === -1) return text;
+
+  const length = text.length;
+  const parts: string[] = [];
+  let last = 0;
+
+  while (amp !== -1) {
+    const start = amp + 1;
+    if (start >= length) break;
+    const first = text.charCodeAt(start);
+
+    if (first === CHAR_AMP) {
+      amp = start;
+      continue;
+    }
+
+    if (first === CHAR_HASH) {
+      let cursor = start + 1;
+      const hex = cursor < length && (text.charCodeAt(cursor) | 0x20) === 0x78;
+      if (hex) cursor++;
+      const digitsStart = cursor;
+      let codePoint = 0;
+      while (cursor < length) {
+        const digit = hex ? hexDigitValue(text.charCodeAt(cursor)) : text.charCodeAt(cursor) - 48;
+        if (digit < 0 || digit > (hex ? 15 : 9)) break;
+        if (codePoint <= 0x10ffff) codePoint = codePoint * (hex ? 16 : 10) + digit;
+        cursor++;
+      }
+      if (
+        cursor > digitsStart &&
+        cursor < length &&
+        text.charCodeAt(cursor) === CHAR_SEMI &&
+        codePoint > 0 &&
+        codePoint <= 0x10ffff &&
+        (codePoint < 0xd800 || codePoint > 0xdfff)
+      ) {
+        if (amp > last) parts.push(text.slice(last, amp));
+        parts.push(String.fromCodePoint(codePoint));
+        last = cursor + 1;
+        amp = text.indexOf('&', last);
+      } else {
+        amp = text.indexOf('&', cursor);
+      }
+      continue;
+    }
+
+    if (((first | 0x20) - 97) >>> 0 <= 25) {
+      namedReplacement = '';
+      namedEntityDecoder.startEntity(DecodingMode.Legacy);
+      let consumed = namedEntityDecoder.write(text, start);
+      if (consumed === -1) consumed = namedEntityDecoder.end();
+      if (consumed > 0) {
+        if (amp > last) parts.push(text.slice(last, amp));
+        parts.push(namedReplacement);
+        last = amp + consumed;
+        amp = text.indexOf('&', last);
+        continue;
+      }
+    }
+
+    amp = text.indexOf('&', start);
+  }
+
+  if (last === 0) return text;
+  if (last < length) parts.push(text.slice(last));
+  return parts.join('');
 }
 
 /**
@@ -230,8 +304,8 @@ function textOnlyEnd(html: string, name: string, from: number): number {
 
 /**
  * Collapsible whitespace: JavaScript's whitespace class, wider than HTML's
- * ASCII set, so a raw no-break space collapses the way `&nbsp;` does once
- * decoded to a plain space.
+ * ASCII set, so no-break spaces (raw or from `&nbsp;`) and other Unicode
+ * spaces collapse outside `<pre>` just like ASCII spaces.
  */
 const WHITESPACE_RUN = /\s+/g;
 
