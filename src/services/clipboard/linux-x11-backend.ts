@@ -6,15 +6,22 @@
 import { spawn } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { collectByteWindow } from './byte-window.js';
-import { inspectSelection, type LinuxSelection, readSelection } from './linux-selection.js';
+import {
+  inspectSelection,
+  type LinuxSelection,
+  readConfidentialHintSecret,
+  readRawSelection,
+  readSelection,
+} from './linux-selection.js';
 import type {
   ByteRange,
   ClipboardBackend,
   ClipboardFormat,
   InspectResult,
+  RawReadResult,
   ReadResult,
 } from './types.js';
-import { clipboardOutcome, isClipboardOutcome } from './types.js';
+import { abortReason, attachAbortKill, clipboardOutcome, isClipboardOutcome } from './types.js';
 
 const PLATFORM = 'Linux X11';
 
@@ -43,6 +50,21 @@ function targetOf(args: readonly string[]): string | undefined {
 }
 
 /**
+ * Linear-time check for xclip's `"target <T> not available"` diagnostic,
+ * supporting target names that contain spaces.
+ */
+function hasTargetNotAvailable(stderr: string): boolean {
+  for (const line of stderr.split(/\r?\n/)) {
+    const start = line.indexOf('target ');
+    if (start >= 0) {
+      const end = line.lastIndexOf(' not available');
+      if (end > start + 'target '.length) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Classify a non-zero xclip exit from its diagnostic. xclip 0.13 (the release
  * most distributions ship) prints "Error: target <T> not available" both when
  * nothing owns the selection and when the owner cannot convert to `T`; git
@@ -62,7 +84,7 @@ function xclipFailure(code: number | string | null, stderr: string, target?: str
   if (/There is no owner for the \S+ selection/i.test(stderr)) {
     return clipboardOutcome(PLATFORM, message, { category: 'empty' });
   }
-  if (/target \S+ not available|cannot convert \S+ selection to target/.test(stderr)) {
+  if (hasTargetNotAvailable(stderr) || /cannot convert \S+ selection to target/.test(stderr)) {
     return clipboardOutcome(PLATFORM, message, {
       category: target === 'TARGETS' ? 'empty' : 'format_unavailable',
     });
@@ -92,19 +114,39 @@ function spawnFailure(helper: 'xclip' | 'xsel', error: Error): Error {
  * Run `xclip -o` with `args`, streaming its stdout through `consume` instead
  * of buffering it — `consume` decides how much (if any) of the stream to retain.
  */
-function runXclipStream<T>(args: string[], consume: (stdout: Readable) => Promise<T>): Promise<T> {
+function runXclipStream<T>(
+  args: string[],
+  consume: (stdout: Readable) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const child = spawn('xclip', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    let settled = false;
+    const settle = (error?: unknown, value?: T) => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      if (error !== undefined) reject(error);
+      else resolve(value as T);
+    };
+    const detachAbort = attachAbortKill(child, signal, (error) => settle(error));
+
     const resultPromise = consume(child.stdout as Readable);
+    resultPromise.catch(() => undefined);
     const err: Buffer[] = [];
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('close', (code) => {
-      resultPromise.then((result) => {
-        if (code === 0) resolve(result);
-        else reject(xclipFailure(code, Buffer.concat(err).toString('utf8').trim(), targetOf(args)));
-      }, reject);
+      resultPromise.then(
+        (result) => {
+          if (code === 0) settle(undefined, result);
+          else
+            settle(xclipFailure(code, Buffer.concat(err).toString('utf8').trim(), targetOf(args)));
+        },
+        (consumeError) => settle(consumeError),
+      );
     });
-    child.on('error', (error) => reject(spawnFailure('xclip', error)));
+    child.on('error', (error) => settle(spawnFailure('xclip', error)));
   });
 }
 
@@ -117,7 +159,8 @@ function runXclipStream<T>(args: string[], consume: (stdout: Readable) => Promis
  * A failed run never forks, so its outcome waits for `close`, by which point
  * the whole diagnostic has been read.
  */
-function runXclipInput(args: string[], content: Buffer): Promise<void> {
+function runXclipInput(args: string[], content: Buffer, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const child = spawn('xclip', args, { shell: false, stdio: ['pipe', 'ignore', 'pipe'] });
     const err: Buffer[] = [];
@@ -126,9 +169,11 @@ function runXclipInput(args: string[], content: Buffer): Promise<void> {
     const settle = (error?: Error) => {
       if (settled) return;
       settled = true;
+      detachAbort();
       if (error) reject(error);
       else resolve();
     };
+    const detachAbort = attachAbortKill(child, signal, (error) => settle(error));
 
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('error', (error) => settle(spawnFailure('xclip', error)));
@@ -142,10 +187,14 @@ function runXclipInput(args: string[], content: Buffer): Promise<void> {
       // Release this end of the pipe the forked owner still holds.
       child.stderr?.destroy();
     });
-    child.on('close', (code, signal) => {
+    child.on('close', (code, exitSignal) => {
       if (code === 0) return;
       settle(
-        xclipFailure(code ?? signal, Buffer.concat(err).toString('utf8').trim(), targetOf(args)),
+        xclipFailure(
+          code ?? exitSignal,
+          Buffer.concat(err).toString('utf8').trim(),
+          targetOf(args),
+        ),
       );
     });
 
@@ -157,12 +206,13 @@ function runXclipInput(args: string[], content: Buffer): Promise<void> {
 const WHOLE_STREAM: ByteRange = { offset: 0, limit: Number.MAX_SAFE_INTEGER };
 
 /** The targets the selection owner offers — empty when nothing owns it. */
-async function listTargets(): Promise<string[]> {
+async function listTargets(signal?: AbortSignal): Promise<string[]> {
   let listing: Buffer;
   try {
     ({ window: listing } = await runXclipStream(
       ['-o', '-selection', 'clipboard', '-t', 'TARGETS'],
       (stdout) => collectByteWindow(stdout, WHOLE_STREAM),
+      signal,
     ));
   } catch (error) {
     if (isClipboardOutcome(error) && error.category === 'empty') return [];
@@ -183,19 +233,30 @@ async function listTargets(): Promise<string[]> {
  * zero-byte representation that still reads as text. `xsel --clear` sets the
  * selection owner to `None`, which is what actually empties the clipboard.
  */
-function runXsel(args: string[]): Promise<void> {
+function runXsel(args: string[], signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const child = spawn('xsel', args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    let settled = false;
+    const settle = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      if (error) reject(error);
+      else resolve();
+    };
+    const detachAbort = attachAbortKill(child, signal, (error) => settle(error));
+
     const err: Buffer[] = [];
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('close', (code) => {
       if (code === 0) {
-        resolve();
+        settle();
         return;
       }
       const stderr = Buffer.concat(err).toString('utf8').trim();
       const message = `xsel exited ${code}: ${stderr}`;
-      reject(
+      settle(
         /Can't open display/.test(stderr)
           ? clipboardOutcome(PLATFORM, message, {
               category: 'clipboard_unavailable',
@@ -204,7 +265,7 @@ function runXsel(args: string[]): Promise<void> {
           : new Error(message),
       );
     });
-    child.on('error', (error) => reject(spawnFailure('xsel', error)));
+    child.on('error', (error) => settle(spawnFailure('xsel', error)));
   });
 }
 
@@ -213,19 +274,31 @@ const X11_SELECTION: LinuxSelection = {
   platform: PLATFORM,
   formatTypes: FORMAT_TARGETS,
   listTypes: listTargets,
-  streamType: (target, consume) =>
-    runXclipStream(['-o', '-selection', 'clipboard', '-t', target], consume),
+  streamType: (target, consume, signal) =>
+    runXclipStream(['-o', '-selection', 'clipboard', '-t', target], consume, signal),
 };
 
 /** Linux X11 clipboard backend using xclip. */
 export class LinuxX11Backend implements ClipboardBackend {
+  readonly platform = PLATFORM;
+
+  /** List offered X11 TARGETS without converting any payload target. */
+  listTypes(signal?: AbortSignal): Promise<string[]> {
+    return listTargets(signal);
+  }
+
+  /** Bounded read of `x-kde-passwordManagerHint` matching exact UTF-8 `"secret"`. */
+  readConfidentialHint(signal?: AbortSignal): Promise<boolean> {
+    return readConfidentialHintSecret(X11_SELECTION, signal);
+  }
+
   /**
    * Only recognized targets are converted to measure them: converting an
    * ICCCM side-effect target (`DELETE`) or a parameterized one (`MULTIPLE`) is
    * unsafe, so every other target is listed without a size.
    */
-  inspect(): Promise<InspectResult> {
-    return inspectSelection(X11_SELECTION);
+  inspect(signal?: AbortSignal): Promise<InspectResult> {
+    return inspectSelection(X11_SELECTION, signal);
   }
 
   /**
@@ -233,21 +306,36 @@ export class LinuxX11Backend implements ClipboardBackend {
    * `xclip`-owned selection — the state this backend's own writes leave —
    * answers any requested target with its one buffer.
    */
-  read(format: ClipboardFormat, range: ByteRange, item?: number): Promise<ReadResult> {
-    return readSelection(X11_SELECTION, format, range, item);
+  read(
+    format: ClipboardFormat,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<ReadResult> {
+    return readSelection(X11_SELECTION, format, range, item, signal);
+  }
+
+  readRaw(
+    type: string,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<RawReadResult> {
+    return readRawSelection(X11_SELECTION, type, range, item, signal);
   }
 
   async write(
     content: string,
     format: 'text' | 'html',
+    signal?: AbortSignal,
   ): Promise<{ format: 'text' | 'html'; byteSize: number }> {
     const buf = Buffer.from(content, 'utf8');
     const target = format === 'text' ? 'UTF8_STRING' : 'text/html';
-    await runXclipInput(['-i', '-selection', 'clipboard', '-t', target], buf);
+    await runXclipInput(['-i', '-selection', 'clipboard', '-t', target], buf, signal);
     return { format, byteSize: buf.byteLength };
   }
 
-  async clear(): Promise<void> {
-    await runXsel(['--clipboard', '--clear']);
+  async clear(signal?: AbortSignal): Promise<void> {
+    await runXsel(['--clipboard', '--clear'], signal);
   }
 }

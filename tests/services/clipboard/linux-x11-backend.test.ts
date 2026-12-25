@@ -5,12 +5,14 @@
 
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 
 import { spawn } from 'node:child_process';
 import { LinuxX11Backend } from '@/services/clipboard/linux-x11-backend.js';
+import { KILL_GRACE_MS } from '@/services/clipboard/types.js';
 import { REAL_PNG_13x7 } from './png-fixtures.js';
 import { requestedType, scriptedSpawn } from './scripted-spawn.js';
 import { URI_LIST, URI_LIST_OMITTED, URI_LIST_PATHS } from './uri-list-fixtures.js';
@@ -996,4 +998,332 @@ describe('LinuxX11Backend — files from text/uri-list (#59)', () => {
     expect((await backend.read('text', FULL)).content.toString('utf8')).toBe('plain');
     expect(requested).toEqual(['TARGETS', 'UTF8_STRING']);
   });
+});
+
+describe('LinuxX11Backend — AbortSignal, hung helpers, and settled daemon safety (#63)', () => {
+  let backend: LinuxX11Backend;
+
+  beforeEach(() => {
+    backend = new LinuxX11Backend();
+    vi.resetAllMocks();
+  });
+
+  it('rejects immediately without spawning xclip or xsel when already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(backend.inspect(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(backend.read('text', FULL, undefined, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.write('hi', 'text', controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.clear(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['xclip -o (inspect)', (b: LinuxX11Backend, s: AbortSignal) => b.inspect(s)],
+    ['xclip -i (write)', (b: LinuxX11Backend, s: AbortSignal) => b.write('hi', 'text', s)],
+    ['xsel --clear (clear)', (b: LinuxX11Backend, s: AbortSignal) => b.clear(s)],
+  ])('kills hung %s with SIGTERM then SIGKILL on abort', async (_label, invoke) => {
+    vi.useFakeTimers();
+    try {
+      const fake = scriptedSpawn(() => ({ hang: 'ignore-sigterm' }));
+      mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+      const controller = new AbortController();
+
+      const pending = invoke(backend, controller.signal);
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM']);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('inspectSelection rethrows abort instead of recording measurementFailed and continuing', async () => {
+    const controller = new AbortController();
+    let resolveHungSpawn!: () => void;
+    const hungSpawned = new Promise<void>((resolve) => {
+      resolveHungSpawn = resolve;
+    });
+    const fake = scriptedSpawn((_cmd, args) => {
+      if (requestedType(args) === 'TARGETS')
+        return { stdout: 'UTF8_STRING\ntext/html\nimage/png\n' };
+      resolveHungSpawn();
+      return { hang: true };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const inspectPromise = backend.inspect(controller.signal);
+    await hungSpawned;
+    expect(fake.calls).toHaveLength(2); // TARGETS + UTF8_STRING (hung)
+
+    controller.abort();
+    await expect(inspectPromise).rejects.toMatchObject({ name: 'AbortError' });
+    // Must not continue to text/html or image/png.
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it('readSelection rethrows abort instead of falling through to the next candidate target', async () => {
+    const controller = new AbortController();
+    let resolveHungSpawn!: () => void;
+    const hungSpawned = new Promise<void>((resolve) => {
+      resolveHungSpawn = resolve;
+    });
+    const fake = scriptedSpawn((_cmd, args) => {
+      if (requestedType(args) === 'TARGETS') return { stdout: 'UTF8_STRING\nSTRING\n' };
+      resolveHungSpawn();
+      return { hang: true };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const readPromise = backend.read('text', FULL, undefined, controller.signal);
+    await hungSpawned;
+    expect(fake.calls).toHaveLength(2); // TARGETS + UTF8_STRING (hung)
+
+    controller.abort();
+    await expect(readPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it('settled xclip -i daemon is never killed if the signal aborts after write resolves', async () => {
+    const fake = scriptedSpawn(() => ({ forks: true }));
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    const controller = new AbortController();
+
+    await backend.write('keep alive', 'text', controller.signal);
+    controller.abort();
+
+    expect(fake.calls[0]?.killSignals).toEqual([]);
+  });
+});
+
+describe('LinuxX11Backend — listTypes (#65) and x-kde-passwordManagerHint (#64)', () => {
+  let backend: LinuxX11Backend;
+
+  beforeEach(() => {
+    backend = new LinuxX11Backend();
+    vi.resetAllMocks();
+  });
+
+  it('listTypes() queries TARGETS without reading payloads and returns [] when unowned', async () => {
+    const fake = scriptedSpawn((_cmd, args) => {
+      expect(requestedType(args)).toBe('TARGETS');
+      return { stdout: 'TARGETS\nTIMESTAMP\nUTF8_STRING\ntext/html\n' };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    await expect(backend.listTypes()).resolves.toEqual([
+      'TARGETS',
+      'TIMESTAMP',
+      'UTF8_STRING',
+      'text/html',
+    ]);
+    expect(fake.calls).toHaveLength(1);
+
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        exitCode: 1,
+        stderr: 'xclip: Error: There is no owner for the CLIPBOARD selection',
+      }),
+    );
+    await expect(backend.listTypes()).resolves.toEqual([]);
+  });
+
+  it.each([
+    ['exact "secret"', 'secret', true],
+    ['trailing newline', 'secret\n', false],
+    ['uppercase', 'SECRET', false],
+    ['other value', 'public', false],
+    ['empty', '', false],
+    ['oversized payload starting with secret', `secret${'x'.repeat(200)}`, false],
+  ])('readConfidentialHint(): %s -> %s', async (_label, payload, expected) => {
+    const fake = scriptedSpawn((_cmd, args) => {
+      expect(requestedType(args)).toBe('x-kde-passwordManagerHint');
+      return { stdout: payload };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    await expect(backend.readConfidentialHint()).resolves.toBe(expected);
+  });
+
+  it.each([
+    ['text', 'UTF8_STRING', Buffer.from('pw123')],
+    ['html', 'text/html', Buffer.from('<b>pw</b>')],
+    ['rtf', 'text/rtf', Buffer.from('{\\rtf1 pw}')],
+    ['image', 'image/png', REAL_PNG_13x7],
+    ['files', 'text/uri-list', Buffer.from(URI_LIST)],
+  ] as const)(
+    'read(%s) sets confidential: true when x-kde-passwordManagerHint is "secret"',
+    async (format, target, payload) => {
+      const fake = scriptedSpawn((_cmd, args) => {
+        const t = requestedType(args);
+        if (t === 'TARGETS') return { stdout: `TARGETS\n${target}\nx-kde-passwordManagerHint\n` };
+        if (t === 'x-kde-passwordManagerHint') return { stdout: 'secret' };
+        return { stdout: payload };
+      });
+      mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+      const res = await backend.read(format, FULL);
+      expect(res.confidential).toBe(true);
+      expect(fake.calls).toHaveLength(3);
+    },
+  );
+
+  it('read() adds zero extra spawns when x-kde-passwordManagerHint is unlisted and ignores non-"secret"', async () => {
+    const fakeUnlisted = scriptedSpawn((_cmd, args) => {
+      if (requestedType(args) === 'TARGETS') return { stdout: 'TARGETS\nUTF8_STRING\n' };
+      return { stdout: 'hello' };
+    });
+    mockSpawn.mockImplementation(fakeUnlisted.spawnImpl as unknown as typeof spawn);
+    const unlisted = await backend.read('text', FULL);
+    expect(unlisted).not.toHaveProperty('confidential');
+    expect(fakeUnlisted.calls).toHaveLength(2);
+
+    const fakeOther = scriptedSpawn((_cmd, args) => {
+      const t = requestedType(args);
+      if (t === 'TARGETS') return { stdout: 'TARGETS\nUTF8_STRING\nx-kde-passwordManagerHint\n' };
+      if (t === 'x-kde-passwordManagerHint') return { stdout: 'public' };
+      return { stdout: 'hello' };
+    });
+    mockSpawn.mockImplementation(fakeOther.spawnImpl as unknown as typeof spawn);
+    const other = await backend.read('text', FULL);
+    expect(other).not.toHaveProperty('confidential');
+
+    const fakeFail = scriptedSpawn((_cmd, args) => {
+      const t = requestedType(args);
+      if (t === 'TARGETS') return { stdout: 'TARGETS\nUTF8_STRING\nx-kde-passwordManagerHint\n' };
+      if (t === 'x-kde-passwordManagerHint') return { exitCode: 1, stderr: 'conversion failed' };
+      return { stdout: 'hello' };
+    });
+    mockSpawn.mockImplementation(fakeFail.spawnImpl as unknown as typeof spawn);
+    const failClosed = await backend.read('text', FULL);
+    expect(failClosed.confidential).toBe(true);
+  });
+});
+
+describe('LinuxX11Backend — readRaw (#67) and xclipFailure target-with-spaces fold-in', () => {
+  let backend: LinuxX11Backend;
+
+  beforeEach(() => {
+    backend = new LinuxX11Backend();
+    vi.resetAllMocks();
+  });
+
+  it.each(['DELETE', 'INSERT_PROPERTY', 'INSERT_SELECTION', 'MULTIPLE', 'SAVE_TARGETS'])(
+    'refuses selection protocol control target %s with ValidationError before spawning xclip',
+    async (target) => {
+      await expect(backend.readRaw(target, FULL)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+      });
+      expect(mockSpawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads an exact offered raw type, detects full-payload encoding across slices, and propagates confidential', async () => {
+    const payload = Buffer.concat([
+      Buffer.from('abcdefgh'),
+      Buffer.from([0x00]),
+      Buffer.from('tail'),
+    ]);
+    const fake = scriptedSpawn((_cmd, args) => {
+      const t = requestedType(args);
+      if (t === 'TARGETS') {
+        return {
+          stdout: 'TARGETS\nchromium/x-source-url\napplication/x-bin\nx-kde-passwordManagerHint\n',
+        };
+      }
+      if (t === 'chromium/x-source-url') return { stdout: 'https://example.com/page#s1' };
+      if (t === 'application/x-bin') return { stdout: payload };
+      if (t === 'x-kde-passwordManagerHint') return { stdout: 'secret' };
+      return { exitCode: 1, stderr: `Error: target ${t} not available` };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const url = await backend.readRaw('chromium/x-source-url', FULL);
+    expect(url).toMatchObject({
+      type: 'chromium/x-source-url',
+      encoding: 'utf-8',
+      totalByteSize: 27,
+      itemCount: 1,
+      confidential: true,
+    });
+    expect(url.content.toString('utf8')).toBe('https://example.com/page#s1');
+
+    // NUL byte lies past slice 0 ([0, 4)): encoding must still be base64 on slice 0.
+    const binSlice0 = await backend.readRaw('application/x-bin', { offset: 0, limit: 4 });
+    expect(binSlice0.encoding).toBe('base64');
+    expect(binSlice0.content.toString('utf8')).toBe('abcd');
+    expect(binSlice0.totalByteSize).toBe(payload.byteLength);
+  });
+
+  it('returns empty or format_unavailable when clipboard is empty, item > 0, or target is not listed', async () => {
+    mockSpawn.mockReturnValueOnce(fakeChild({ stdout: '' }));
+    await expect(backend.readRaw('chromium/x-source-url', FULL)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'empty',
+    });
+
+    mockSpawn.mockReturnValueOnce(targets('chromium/x-source-url'));
+    await expect(backend.readRaw('chromium/x-source-url', FULL, 1)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+    });
+
+    mockSpawn.mockReturnValueOnce(targets('UTF8_STRING'));
+    await expect(backend.readRaw('chromium/x-source-url', FULL)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+    });
+  });
+
+  it('classifies xclip "target <name with spaces> not available" as format_unavailable', async () => {
+    const fake = scriptedSpawn((_cmd, args) => {
+      if (requestedType(args) === 'TARGETS') return { stdout: 'TARGETS\nHTML Format\n' };
+      return { exitCode: 1, stderr: 'Error: target HTML Format not available' };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    await expect(backend.readRaw('HTML Format', FULL)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+      platform: 'Linux X11',
+    });
+  });
+
+  it('keeps xclip stderr classification strictly linear on repeated target tokens and CRLF breaks', async () => {
+    const shapes: Array<{ build: (n: number) => string; name: string }> = [
+      { name: 'repeated-opener', build: (n) => 'target '.repeat(Math.ceil(n / 7)) },
+      { name: 'crlf-breaks', build: (n) => '  \r\n'.repeat(Math.ceil(n / 4)) },
+      { name: 'long-line-nl', build: (n) => `target ${'a'.repeat(n)}\n` },
+    ];
+
+    const timeBatchUs = async (stderr: string, reps: number): Promise<number> => {
+      const start = process.threadCpuUsage();
+      for (let i = 0; i < reps; i++) {
+        mockSpawn.mockReturnValueOnce(targets('HTML Format'));
+        mockSpawn.mockReturnValueOnce(fakeChild({ exitCode: 1, stderr }));
+        await backend.readRaw('HTML Format', FULL).catch(() => undefined);
+      }
+      const diff = process.threadCpuUsage(start);
+      return (diff.user + diff.system) / reps;
+    };
+
+    for (const shape of shapes) {
+      const sizes = [5_000, 20_000, 80_000, 320_000];
+      let bestFullRatio = Infinity;
+      for (let round = 0; round < 3; round++) {
+        const base = await timeBatchUs(shape.build(sizes[0]!), 3);
+        const large = await timeBatchUs(shape.build(sizes.at(-1)!), 1);
+        const ratio = large / Math.max(base, 1);
+        if (ratio < bestFullRatio) bestFullRatio = ratio;
+      }
+      expect(bestFullRatio, shape.name).toBeLessThan(256);
+    }
+  }, 0);
 });

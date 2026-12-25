@@ -6,15 +6,22 @@
 import { spawn } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { collectByteWindow } from './byte-window.js';
-import { inspectSelection, type LinuxSelection, readSelection } from './linux-selection.js';
+import {
+  inspectSelection,
+  type LinuxSelection,
+  readConfidentialHintSecret,
+  readRawSelection,
+  readSelection,
+} from './linux-selection.js';
 import type {
   ByteRange,
   ClipboardBackend,
   ClipboardFormat,
   InspectResult,
+  RawReadResult,
   ReadResult,
 } from './types.js';
-import { clipboardOutcome, isClipboardOutcome } from './types.js';
+import { abortReason, attachAbortKill, clipboardOutcome, isClipboardOutcome } from './types.js';
 
 const PLATFORM = 'Linux Wayland';
 
@@ -83,19 +90,35 @@ function spawnFailure(helper: 'wl-paste' | 'wl-copy', error: Error): Error {
 function runWlPasteStream<T>(
   args: string[],
   consume: (stdout: Readable) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const child = spawn('wl-paste', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    let settled = false;
+    const settle = (error?: unknown, value?: T) => {
+      if (settled) return;
+      settled = true;
+      detachAbort();
+      if (error !== undefined) reject(error);
+      else resolve(value as T);
+    };
+    const detachAbort = attachAbortKill(child, signal, (error) => settle(error));
+
     const resultPromise = consume(child.stdout as Readable);
+    resultPromise.catch(() => undefined);
     const err: Buffer[] = [];
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('close', (code) => {
-      resultPromise.then((result) => {
-        if (code === 0) resolve(result);
-        else reject(helperFailure('wl-paste', code, Buffer.concat(err).toString('utf8').trim()));
-      }, reject);
+      resultPromise.then(
+        (result) => {
+          if (code === 0) settle(undefined, result);
+          else settle(helperFailure('wl-paste', code, Buffer.concat(err).toString('utf8').trim()));
+        },
+        (consumeError) => settle(consumeError),
+      );
     });
-    child.on('error', (error) => reject(spawnFailure('wl-paste', error)));
+    child.on('error', (error) => settle(spawnFailure('wl-paste', error)));
   });
 }
 
@@ -103,11 +126,13 @@ function runWlPasteStream<T>(
 const WHOLE_STREAM: ByteRange = { offset: 0, limit: Number.MAX_SAFE_INTEGER };
 
 /** The MIME types on offer — empty when nothing is copied. */
-async function listTypes(): Promise<string[]> {
+async function listTypes(signal?: AbortSignal): Promise<string[]> {
   let listing: Buffer;
   try {
-    ({ window: listing } = await runWlPasteStream(['--list-types'], (stdout) =>
-      collectByteWindow(stdout, WHOLE_STREAM),
+    ({ window: listing } = await runWlPasteStream(
+      ['--list-types'],
+      (stdout) => collectByteWindow(stdout, WHOLE_STREAM),
+      signal,
     ));
   } catch (error) {
     if (isClipboardOutcome(error) && error.category === 'empty') return [];
@@ -142,7 +167,8 @@ function payloadArgs(mime: string): string[] {
  * before draining it — it connects to the compositor first — so its exit
  * status, not the EPIPE, says why.
  */
-function runWlCopy(args: string[], content?: Buffer): Promise<void> {
+function runWlCopy(args: string[], content?: Buffer, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const child = spawn('wl-copy', args, {
       shell: false,
@@ -155,11 +181,13 @@ function runWlCopy(args: string[], content?: Buffer): Promise<void> {
     const settle = (error?: Error) => {
       if (settled) return;
       settled = true;
+      detachAbort();
       // Detach the backgrounded selection owner from this process's lifetime.
       child.unref();
       if (error) reject(error);
       else resolve();
     };
+    const detachAbort = attachAbortKill(child, signal, (error) => settle(error));
 
     child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
     child.on('error', (error) => settle(spawnFailure('wl-copy', error)));
@@ -170,10 +198,14 @@ function runWlCopy(args: string[], content?: Buffer): Promise<void> {
     child.on('exit', (code) => {
       if (code !== 0) return;
       settle(stdinError && new Error(`wl-copy stdin write failed: ${stdinError.message}`));
+      // Release this end of the pipe the forked owner still holds.
+      child.stderr?.destroy();
     });
-    child.on('close', (code, signal) => {
+    child.on('close', (code, exitSignal) => {
       if (code === 0) return;
-      settle(helperFailure('wl-copy', code ?? signal, Buffer.concat(err).toString('utf8').trim()));
+      settle(
+        helperFailure('wl-copy', code ?? exitSignal, Buffer.concat(err).toString('utf8').trim()),
+      );
     });
 
     // stdin is a pipe exactly when there is content to send.
@@ -186,33 +218,60 @@ const WAYLAND_SELECTION: LinuxSelection = {
   platform: PLATFORM,
   formatTypes: FORMAT_MIME_TYPES,
   listTypes,
-  streamType: (mime, consume) => runWlPasteStream(payloadArgs(mime), consume),
+  streamType: (mime, consume, signal) => runWlPasteStream(payloadArgs(mime), consume, signal),
 };
 
 /** Linux Wayland clipboard backend using wl-paste/wl-copy. */
 export class LinuxWaylandBackend implements ClipboardBackend {
+  readonly platform = PLATFORM;
+
+  /** List offered Wayland MIME types via `--list-types` without reading payloads. */
+  listTypes(signal?: AbortSignal): Promise<string[]> {
+    return listTypes(signal);
+  }
+
+  /** Bounded read of `x-kde-passwordManagerHint` matching exact UTF-8 `"secret"`. */
+  readConfidentialHint(signal?: AbortSignal): Promise<boolean> {
+    return readConfidentialHintSecret(WAYLAND_SELECTION, signal);
+  }
+
   /** Only recognized MIME types are read to measure them; the rest are listed without a size. */
-  inspect(): Promise<InspectResult> {
-    return inspectSelection(WAYLAND_SELECTION);
+  inspect(signal?: AbortSignal): Promise<InspectResult> {
+    return inspectSelection(WAYLAND_SELECTION, signal);
   }
 
   /** Presence is decided from `--list-types`, never from a read succeeding. */
-  read(format: ClipboardFormat, range: ByteRange, item?: number): Promise<ReadResult> {
-    return readSelection(WAYLAND_SELECTION, format, range, item);
+  read(
+    format: ClipboardFormat,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<ReadResult> {
+    return readSelection(WAYLAND_SELECTION, format, range, item, signal);
+  }
+
+  readRaw(
+    type: string,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<RawReadResult> {
+    return readRawSelection(WAYLAND_SELECTION, type, range, item, signal);
   }
 
   async write(
     content: string,
     format: 'text' | 'html',
+    signal?: AbortSignal,
   ): Promise<{ format: 'text' | 'html'; byteSize: number }> {
     const buf = Buffer.from(content, 'utf8');
-    await runWlCopy(['-t', format === 'text' ? 'text/plain' : 'text/html'], buf);
+    await runWlCopy(['-t', format === 'text' ? 'text/plain' : 'text/html'], buf, signal);
     return { format, byteSize: buf.byteLength };
   }
 
-  async clear(): Promise<void> {
+  async clear(signal?: AbortSignal): Promise<void> {
     // wl-copy --clear reads no stdin and exits as soon as the empty selection
     // is set; copying an empty payload would leave an owned representation.
-    await runWlCopy(['--clear']);
+    await runWlCopy(['--clear'], undefined, signal);
   }
 }

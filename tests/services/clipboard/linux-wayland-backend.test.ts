@@ -5,12 +5,14 @@
 
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 
 import { spawn } from 'node:child_process';
 import { LinuxWaylandBackend } from '@/services/clipboard/linux-wayland-backend.js';
+import { KILL_GRACE_MS } from '@/services/clipboard/types.js';
 import { REAL_PNG_13x7 } from './png-fixtures.js';
 import { requestedType, scriptedSpawn } from './scripted-spawn.js';
 import { URI_LIST, URI_LIST_OMITTED, URI_LIST_PATHS } from './uri-list-fixtures.js';
@@ -64,16 +66,28 @@ function listing(...types: string[]) {
 function fakeWlCopyChild() {
   const child = new EventEmitter() as ReturnType<typeof spawn>;
   const stderrEmitter = new EventEmitter();
+  const destroy = vi.fn();
+  Object.assign(stderrEmitter, { destroy });
   const stdinEmitter = new EventEmitter() as typeof child.stdin;
   const end = vi.fn();
   (stdinEmitter as unknown as { end: typeof end }).end = end;
+  const kill = vi.fn().mockReturnValue(true);
   Object.assign(child, {
+    pid: 4242,
     stdout: null,
     stderr: stderrEmitter,
     stdin: stdinEmitter,
     unref: vi.fn(),
+    kill,
   });
-  return { child, stderr: stderrEmitter, stdin: stdinEmitter, stdinEnd: end };
+  return {
+    child,
+    stderr: stderrEmitter,
+    stderrDestroy: destroy,
+    stdin: stdinEmitter,
+    stdinEnd: end,
+    kill,
+  };
 }
 
 /** Track settlement of a promise without awaiting it. */
@@ -443,7 +457,7 @@ describe('LinuxWaylandBackend', () => {
     });
 
     it('unrefs the child once it has exited so the process can detach', async () => {
-      const { child } = fakeWlCopyChild();
+      const { child, stderrDestroy } = fakeWlCopyChild();
       mockSpawn.mockReturnValueOnce(child);
 
       const write = backend.write('detach me', 'text');
@@ -451,6 +465,7 @@ describe('LinuxWaylandBackend', () => {
       await write;
 
       expect((child as unknown as { unref: ReturnType<typeof vi.fn> }).unref).toHaveBeenCalled();
+      expect(stderrDestroy).toHaveBeenCalledTimes(1);
     });
 
     it('rejects with the captured stderr on a non-zero exit', async () => {
@@ -1132,5 +1147,210 @@ describe('LinuxWaylandBackend — files from text/uri-list (#59)', () => {
     const requested = offer({ 'text/uri-list': URI_LIST, 'text/plain': 'plain' });
     expect((await backend.read('text', FULL)).content.toString('utf8')).toBe('plain');
     expect(requested).toEqual(['--list-types', 'text/plain']);
+  });
+});
+
+describe('LinuxWaylandBackend — AbortSignal, hung helpers, and settled daemon safety (#63)', () => {
+  let backend: LinuxWaylandBackend;
+
+  beforeEach(() => {
+    backend = new LinuxWaylandBackend();
+    vi.resetAllMocks();
+  });
+
+  it('rejects immediately without spawning wl-paste or wl-copy when already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(backend.inspect(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(backend.read('text', FULL, undefined, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.write('hi', 'text', controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.clear(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['wl-paste (inspect)', (b: LinuxWaylandBackend, s: AbortSignal) => b.inspect(s)],
+    ['wl-copy (write)', (b: LinuxWaylandBackend, s: AbortSignal) => b.write('hi', 'text', s)],
+    ['wl-copy --clear (clear)', (b: LinuxWaylandBackend, s: AbortSignal) => b.clear(s)],
+  ])('kills hung %s with SIGTERM then SIGKILL on abort', async (_label, invoke) => {
+    vi.useFakeTimers();
+    try {
+      const fake = scriptedSpawn(() => ({ hang: 'ignore-sigterm' }));
+      mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+      const controller = new AbortController();
+
+      const pending = invoke(backend, controller.signal);
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM']);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('inspectSelection rethrows abort instead of marking measurementFailed and continuing', async () => {
+    const controller = new AbortController();
+    let resolveHungSpawn!: () => void;
+    const hungSpawned = new Promise<void>((resolve) => {
+      resolveHungSpawn = resolve;
+    });
+    const fake = scriptedSpawn((_cmd, args) => {
+      if (args.includes('--list-types')) return { stdout: 'text/plain\ntext/html\n' };
+      resolveHungSpawn();
+      return { hang: true };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const inspectPromise = backend.inspect(controller.signal);
+    await hungSpawned;
+    expect(fake.calls).toHaveLength(2);
+
+    controller.abort();
+    await expect(inspectPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it('settled wl-copy daemon is never killed if the signal aborts after write resolves', async () => {
+    const fake = scriptedSpawn(() => ({ forks: true }));
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    const controller = new AbortController();
+
+    await backend.write('keep alive', 'text', controller.signal);
+    controller.abort();
+
+    expect(fake.calls[0]?.killSignals).toEqual([]);
+  });
+});
+
+describe('LinuxWaylandBackend — listTypes (#65) and x-kde-passwordManagerHint (#64)', () => {
+  let backend: LinuxWaylandBackend;
+
+  beforeEach(() => {
+    backend = new LinuxWaylandBackend();
+    vi.resetAllMocks();
+  });
+
+  it('listTypes() calls wl-paste --list-types without reading payloads and returns [] when empty', async () => {
+    const fake = scriptedSpawn((_cmd, args) => {
+      expect(args).toEqual(['--list-types']);
+      return { stdout: 'text/plain\ntext/html\n' };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    await expect(backend.listTypes()).resolves.toEqual(['text/plain', 'text/html']);
+    expect(fake.calls).toHaveLength(1);
+
+    mockSpawn.mockReturnValueOnce(fakeChild({ exitCode: 1, stderr: 'Nothing is copied' }));
+    await expect(backend.listTypes()).resolves.toEqual([]);
+  });
+
+  it('readConfidentialHint() passes --no-newline and matches exact UTF-8 "secret"', async () => {
+    const fake = scriptedSpawn((_cmd, args) => {
+      expect(args).toEqual(['--no-newline', '-t', 'x-kde-passwordManagerHint']);
+      return { stdout: 'secret' };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    await expect(backend.readConfidentialHint()).resolves.toBe(true);
+
+    const fakeNewline = scriptedSpawn(() => ({ stdout: 'secret\n' }));
+    mockSpawn.mockImplementation(fakeNewline.spawnImpl as unknown as typeof spawn);
+    await expect(backend.readConfidentialHint()).resolves.toBe(false);
+  });
+
+  it('read() sets confidential: true when listed as "secret" and adds zero spawns when unlisted', async () => {
+    const fakeSecret = scriptedSpawn((_cmd, args) => {
+      if (args.includes('--list-types'))
+        return { stdout: 'text/plain\nx-kde-passwordManagerHint\n' };
+      if (requestedType(args) === 'x-kde-passwordManagerHint') {
+        expect(args).toContain('--no-newline');
+        return { stdout: 'secret' };
+      }
+      return { stdout: 'pw123' };
+    });
+    mockSpawn.mockImplementation(fakeSecret.spawnImpl as unknown as typeof spawn);
+    const res = await backend.read('text', FULL);
+    expect(res.confidential).toBe(true);
+    expect(fakeSecret.calls).toHaveLength(3);
+
+    const fakeUnlisted = scriptedSpawn((_cmd, args) => {
+      if (args.includes('--list-types')) return { stdout: 'text/plain\n' };
+      return { stdout: 'plain' };
+    });
+    mockSpawn.mockImplementation(fakeUnlisted.spawnImpl as unknown as typeof spawn);
+    const plain = await backend.read('text', FULL);
+    expect(plain).not.toHaveProperty('confidential');
+    expect(fakeUnlisted.calls).toHaveLength(2);
+  });
+});
+
+describe('LinuxWaylandBackend — readRaw (#67)', () => {
+  let backend: LinuxWaylandBackend;
+
+  beforeEach(() => {
+    backend = new LinuxWaylandBackend();
+    vi.resetAllMocks();
+  });
+
+  it.each(['DELETE', 'INSERT_PROPERTY', 'INSERT_SELECTION', 'MULTIPLE', 'SAVE_TARGETS'])(
+    'refuses selection protocol control target %s with ValidationError before spawning wl-paste',
+    async (target) => {
+      await expect(backend.readRaw(target, FULL)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+      });
+      expect(mockSpawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads an exact offered MIME type with --no-newline, validates full-payload UTF-8, and checks confidential hint', async () => {
+    const payload = Buffer.concat([
+      Buffer.from('hello'),
+      Buffer.from([0xff]),
+      Buffer.from('world'),
+    ]);
+    const fake = scriptedSpawn((_cmd, args) => {
+      if (args.includes('--list-types')) {
+        return {
+          stdout: 'chromium/x-source-url\napplication/octet-stream\nx-kde-passwordManagerHint\n',
+        };
+      }
+      expect(args).toContain('--no-newline');
+      const t = requestedType(args);
+      if (t === 'chromium/x-source-url') return { stdout: 'https://example.com' };
+      if (t === 'application/octet-stream') return { stdout: payload };
+      if (t === 'x-kde-passwordManagerHint') return { stdout: 'secret' };
+      return { exitCode: 1, stderr: `Clipboard content is not available as requested type "${t}"` };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const url = await backend.readRaw('chromium/x-source-url', FULL);
+    expect(url).toMatchObject({
+      type: 'chromium/x-source-url',
+      encoding: 'utf-8',
+      confidential: true,
+      itemCount: 1,
+    });
+    expect(url.content.toString('utf8')).toBe('https://example.com');
+
+    // Invalid UTF-8 byte 0xff sits past slice 0 ([0, 4)): encoding is base64 on slice 0.
+    const bin0 = await backend.readRaw('application/octet-stream', { offset: 0, limit: 4 });
+    expect(bin0.encoding).toBe('base64');
+    expect(bin0.content.toString('utf8')).toBe('hell');
+  });
+
+  it('returns format_unavailable when requested type is absent from --list-types', async () => {
+    mockSpawn.mockReturnValueOnce(listing('text/plain'));
+    await expect(backend.readRaw('text/vcard', FULL)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+      platform: 'Linux Wayland',
+    });
   });
 });

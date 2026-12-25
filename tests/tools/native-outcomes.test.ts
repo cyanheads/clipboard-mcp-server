@@ -10,7 +10,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn(), execFile: vi.fn() }));
@@ -916,7 +916,7 @@ describe('clipboard_write through the stdin writers (#30, #31)', () => {
     expect(textOf(result)).toContain('setting public.html failed');
   });
 
-  it('macOS: previousContent is still captured before the text write, through one JXA read', async () => {
+  it('macOS: previousContent is still captured before the text write, through JXA helpers', async () => {
     const prior = Buffer.from('﻿prior text');
     const fake = install(new MacosBackend(), (_command, args) => {
       const script = jxaScriptOf(args);
@@ -932,6 +932,9 @@ describe('clipboard_write through the stdin writers (#30, #31)', () => {
           }),
         };
       }
+      if (script.includes('pb.types')) {
+        return { stdout: JSON.stringify(['public.utf8-plain-text']) };
+      }
       return { exitCode: 1, stderr: 'unexpected helper script' };
     });
     const result = await runToolContract(clipboardWrite, { content: 'new', format: 'text' });
@@ -939,9 +942,10 @@ describe('clipboard_write through the stdin writers (#30, #31)', () => {
       format: 'text',
       byteSize: 3,
       previousContent: '﻿prior text',
+      previousFormats: ['text'],
     });
     expect(textOf(result)).toContain('prior text');
-    expect(fake.calls.map((call) => call.command)).toEqual(['osascript', 'osascript']);
+    expect(fake.calls.map((call) => call.command)).toEqual(['osascript', 'osascript', 'osascript']);
     expect(fake.calls.some((call) => ['pbcopy', 'pbpaste'].includes(call.command))).toBe(false);
   });
 });
@@ -1056,7 +1060,7 @@ interface WindowsImageWorld {
 function windowsImageScript(world: WindowsImageWorld): HelperScript {
   return (_command, args) => {
     const script = args.at(-1) ?? '';
-    if (script.includes('GetFormats')) {
+    if (script.includes('measurementFailed')) {
       const listing = [
         ...(world.png ? [{ type: 'PNG', bytes: world.png.byteLength }] : []),
         ...(world.bitmap ? [{ type: 'Bitmap' }] : []),
@@ -1211,7 +1215,7 @@ function expectRepresentationChanged(result: Awaited<ReturnType<typeof runToolCo
   const error = wireError(result);
   expect(error).toMatchObject({ code: Conflict, data: { reason: 'representation_changed' } });
   expect(hintOf(error)).toBe(
-    'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format or item. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item on every slice.',
+    'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format, item, maxDimension, or type. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item, maxDimension, and type on every slice.',
   );
   expect(textOf(result)).toContain(hintOf(error));
   expect(result.structuredContent).not.toHaveProperty('content');
@@ -1895,7 +1899,7 @@ function windowsFilesScript(world: { paths: readonly string[]; text?: string }):
     const script = args.at(-1) ?? '';
     const kept = world.paths.filter(listablePath);
     const joined = Buffer.from(kept.join('\n'));
-    if (script.includes('GetFormats')) {
+    if (script.includes('measurementFailed')) {
       return {
         stdout: JSON.stringify([
           kept.length > 0
@@ -1907,7 +1911,7 @@ function windowsFilesScript(world: { paths: readonly string[]; text?: string }):
         ]),
       };
     }
-    if (script.includes('GetFileDropList()') && kept.length > 0) {
+    if (script.includes('DataFormats]::FileDrop') && kept.length > 0) {
       return psWindow(script, joined, { omittedPaths: world.paths.length - kept.length });
     }
     if (script.includes('nativeTextFormats') && world.text !== undefined) {
@@ -2000,5 +2004,176 @@ describe('Windows: the file drop list (#59) and the one-item clipboard (#57)', (
       content: PATHS.join('\n'),
       representationId: `files#0:${sha(PATHS.join('\n'))}`,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #63 — wire-level deadlines, RequestCancelled, and pre-write budget notice.
+// ---------------------------------------------------------------------------
+
+describe('wire-level deadlines and cancellation (#63)', () => {
+  const Timeout = -32004;
+  const RequestCancelled = -32011;
+
+  it('caller cancellation produces RequestCancelled, never clipboard_timeout, on all three tools', async () => {
+    install(new MacosBackend(), () => ({ hang: true }));
+
+    for (const run of [
+      (signal: AbortSignal) =>
+        runToolContract(clipboardInspect, {}, { context: createMockContext({ signal }) }),
+      (signal: AbortSignal) =>
+        runToolContract(
+          clipboardRead,
+          { format: 'text' },
+          { context: createMockContext({ signal }) },
+        ),
+      (signal: AbortSignal) =>
+        runToolContract(
+          clipboardWrite,
+          { content: 'new' },
+          { context: createMockContext({ signal }) },
+        ),
+    ]) {
+      const controller = new AbortController();
+      const pending = run(controller.signal);
+      controller.abort();
+      const error = wireError(await pending);
+      expect(error.code).toBe(RequestCancelled);
+      expect(error.data?.reason).not.toBe('clipboard_timeout');
+    }
+  });
+
+  it('deadline expiry produces retryable clipboard_timeout with recovery on both surfaces', async () => {
+    const timeouts: AbortController[] = [];
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const controller = new AbortController();
+      timeouts.push(controller);
+      return controller.signal;
+    });
+    try {
+      install(new MacosBackend(), () => ({ hang: true }));
+
+      const inspectCall = runToolContract(clipboardInspect, {});
+      timeouts.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
+      const inspectRes = await inspectCall;
+      const inspectErr = wireError(inspectRes);
+      expect(inspectErr).toMatchObject({
+        code: Timeout,
+        data: { reason: 'clipboard_timeout', retryable: true },
+      });
+      expect(hintOf(inspectErr)).toMatch(/clipboard_write/);
+      expect(textOf(inspectRes)).toMatch(/clipboard_write/);
+
+      const readCall = runToolContract(clipboardRead, { format: 'text' });
+      timeouts.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
+      const readRes = await readCall;
+      expect(wireError(readRes)).toMatchObject({
+        code: Timeout,
+        data: { reason: 'clipboard_timeout', retryable: true },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('clipboard_write proceeds and sets enrichment.notice when pre-write read hits its 5 s budget', async () => {
+    const timeouts: Array<{ controller: AbortController; ms: number }> = [];
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      timeouts.push({ controller, ms });
+      return controller.signal;
+    });
+    try {
+      const fake = install(new MacosBackend(), (_cmd, args) => {
+        const script = jxaScriptOf(args);
+        if (script.includes('fileHandleWithStandardInput')) return { stdout: 'written' };
+        return { hang: true };
+      });
+
+      const writeCall = runToolContract(clipboardWrite, { content: 'replacement' });
+      expect(timeouts.map((t) => t.ms)).toEqual([20_000, 5_000]);
+      timeouts[1]?.controller.abort(new DOMException('pre-write timeout', 'TimeoutError'));
+
+      const result = await writeCall;
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        format: 'text',
+        byteSize: 11,
+        notice: 'The previous contents could not be read before the deadline and were replaced.',
+      });
+      expect(textOf(result)).toContain(
+        'The previous contents could not be read before the deadline and were replaced.',
+      );
+      expect(fake.calls).toHaveLength(2);
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #64 & #65 — wire-level confidential omission, read notice, and previousFormats.
+// ---------------------------------------------------------------------------
+
+describe('wire-level confidential markers (#64) and previousFormats (#65)', () => {
+  it('X11: confidential text omits previousContent on write and emits notice on read; X11 control targets produce no false notice', async () => {
+    install(
+      new LinuxX11Backend(),
+      x11Script({
+        version: '0.13',
+        owner: {
+          kind: 'xsel',
+          types: { UTF8_STRING: 'my-secret', 'x-kde-passwordManagerHint': 'secret' },
+        },
+      }),
+    );
+
+    const read = await runToolContract(clipboardRead, { format: 'text' });
+    expect(read.structuredContent).toMatchObject({
+      format: 'text',
+      content: 'my-secret',
+      notice: 'The clipboard content was marked confidential by its source.',
+    });
+
+    const write = await runToolContract(clipboardWrite, { content: 'clean' });
+    expect(write.structuredContent).toEqual({
+      format: 'text',
+      byteSize: 5,
+      previousFormats: ['text'],
+      notice: 'The replaced text was marked confidential by its source and is not returned.',
+    });
+
+    // Only X11 control targets listed -> previousFormats: [] with NO notice.
+    install(new LinuxX11Backend(), (_cmd, args) => {
+      if (args.includes('-i')) return { forks: true };
+      return {
+        stdout:
+          'TARGETS\nTIMESTAMP\nMULTIPLE\nSAVE_TARGETS\nDELETE\nINSERT_PROPERTY\nINSERT_SELECTION\n',
+      };
+    });
+    const controlOnly = await runToolContract(clipboardWrite, { content: 'abc' });
+    expect(controlOnly.structuredContent).toEqual({
+      format: 'text',
+      byteSize: 3,
+      previousFormats: [],
+    });
+    expect(controlOnly.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it('Wayland: replacing an image-only clipboard reports previousFormats: ["image"] and recovery notice', async () => {
+    install(
+      new LinuxWaylandBackend(),
+      waylandScript({ version: '2.2', types: { 'image/png': REAL_PNG_13x7 } }),
+    );
+    const write = await runToolContract(clipboardWrite, { content: 'hello' });
+    expect(write.structuredContent).toEqual({
+      format: 'text',
+      byteSize: 5,
+      previousFormats: ['image'],
+      notice:
+        'The replaced content included image, which previousContent did not capture and can only be recovered by copying again.',
+    });
+    expect(textOf(write)).toContain('**Previous formats:** image');
   });
 });

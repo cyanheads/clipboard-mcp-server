@@ -21,6 +21,11 @@ export interface HelperReply {
    * stay open, so `exit` fires and `close` never does.
    */
   forks?: boolean;
+  /**
+   * Keep the child alive until killed: `true` exits on `SIGTERM` or `SIGKILL`;
+   * `'ignore-sigterm'` ignores `SIGTERM` and exits only on `SIGKILL`.
+   */
+  hang?: true | 'ignore-sigterm';
   stderr?: string;
   stdout?: string | Buffer;
 }
@@ -32,6 +37,8 @@ export type HelperScript = (command: string, args: readonly string[]) => HelperR
 export interface SpawnCall {
   args: string[];
   command: string;
+  /** Signals passed to `child.kill(...)`, in call order. */
+  killSignals: Array<NodeJS.Signals | number | undefined>;
   /** Bytes the backend wrote to the child's stdin, once it ended the stream. */
   stdin: Buffer | undefined;
 }
@@ -46,23 +53,42 @@ export function scriptedSpawn(script: HelperScript) {
   const calls: SpawnCall[] = [];
 
   const spawnImpl = (command: string, args: readonly string[], options?: { stdio?: unknown }) => {
-    const call: SpawnCall = { command, args: [...args], stdin: undefined };
+    const call: SpawnCall = { command, args: [...args], killSignals: [], stdin: undefined };
     calls.push(call);
     const reply = script(command, args);
     const stdio = (Array.isArray(options?.stdio) ? options.stdio : []) as StdioOption[];
     const piped = (index: number) => (stdio[index] ?? 'pipe') === 'pipe';
 
     const child = new EventEmitter() as EventEmitter & {
+      exitCode: number | null;
+      kill: (signal?: NodeJS.Signals | number) => boolean;
       pid: number;
+      signalCode: NodeJS.Signals | null;
       stderr: PassThrough | null;
       stdin: Writable | null;
       stdout: PassThrough | null;
       unref: () => void;
     };
     child.pid = 4242;
+    child.exitCode = null;
+    child.signalCode = null;
     child.unref = () => undefined;
     child.stdout = piped(1) ? new PassThrough() : null;
     child.stderr = piped(2) ? new PassThrough() : null;
+    child.kill = (signal?: NodeJS.Signals | number) => {
+      call.killSignals.push(signal);
+      if (reply.hang === 'ignore-sigterm' && signal !== 'SIGKILL') return true;
+      if (child.exitCode !== null || child.signalCode !== null) return false;
+      const sig = typeof signal === 'string' ? signal : 'SIGTERM';
+      child.signalCode = sig;
+      child.stdout?.end();
+      child.stderr?.end();
+      queueMicrotask(() => {
+        child.emit('exit', null, sig);
+        child.emit('close', null, sig);
+      });
+      return true;
+    };
     if (piped(0)) {
       const chunks: Buffer[] = [];
       child.stdin = new Writable({
@@ -79,6 +105,8 @@ export function scriptedSpawn(script: HelperScript) {
       child.stdin = null;
     }
 
+    if (reply.hang) return child;
+
     setImmediate(() => {
       if (reply.errorCode) {
         child.emit(
@@ -92,6 +120,7 @@ export function scriptedSpawn(script: HelperScript) {
       if (reply.stdout !== undefined && child.stdout) child.stdout.write(reply.stdout);
       if (reply.stderr && child.stderr) child.stderr.write(reply.stderr);
       const code = reply.exitCode ?? 0;
+      child.exitCode = code;
       if (reply.forks) {
         // The forked background process still holds stdout/stderr open.
         setImmediate(() => child.emit('exit', code, null));

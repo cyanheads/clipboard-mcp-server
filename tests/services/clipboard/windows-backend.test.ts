@@ -17,6 +17,7 @@ vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 
 import { spawn } from 'node:child_process';
 import { buildCfHtml } from '@/services/clipboard/cf-html.js';
+import { KILL_GRACE_MS } from '@/services/clipboard/types.js';
 import { WindowsBackend } from '@/services/clipboard/windows-backend.js';
 import { REAL_PNG_13x7 } from './png-fixtures.js';
 import { type HelperScript, scriptedSpawn } from './scripted-spawn.js';
@@ -711,7 +712,7 @@ describe('WindowsBackend — image reads (#43)', () => {
     expect(pngBranch).toBeGreaterThan(script.indexOf('FromStream'));
     const getImage = script.indexOf('[System.Windows.Forms.Clipboard]::GetImage()');
     expect(script.slice(pngBranch, getImage)).toContain(
-      'ComputeHash($png)); width = $w; height = $h }',
+      'ComputeHash($png)); confidential = $confidential; width = $w; height = $h }',
     );
   });
 
@@ -1241,11 +1242,16 @@ describe('WindowsBackend — files from FileDrop (#59)', () => {
     });
   });
 
-  it('the read script takes the drop list from GetFileDropList, slices its LF-joined UTF-8 bytes, and hashes them whole', async () => {
+  it('the read script takes the drop list from GetDataObject, checks confidential markers, slices LF-joined UTF-8 bytes, and hashes them whole', async () => {
     const fake = installFileDrop(() => DROP_LIST);
     await backend.read('files', { offset: 2, limit: 3 });
     const script = fake.calls[0]?.args.at(-1) ?? '';
-    expect(script).toContain('$list = [System.Windows.Forms.Clipboard]::GetFileDropList()');
+    expect(script).toContain('$data = [System.Windows.Forms.Clipboard]::GetDataObject()');
+    expect(script).toContain('ExcludeClipboardContentFromMonitorProcessing');
+    expect(script).toContain('CanIncludeInClipboardHistory');
+    expect(script).toContain(
+      'GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop, $false)',
+    );
     expect(script).toContain('.IndexOfAny([char[]]@(10, 13))');
     expect(script).toContain(
       '$bytes = [System.Text.Encoding]::UTF8.GetBytes([string]::Join([string][char]10, $kept.ToArray()))',
@@ -1255,7 +1261,9 @@ describe('WindowsBackend — files from FileDrop (#59)', () => {
     expect(script).toContain(
       'contentBase64 = [Convert]::ToBase64String($bytes, $start, $sliceLen)',
     );
-    expect(script).toContain('ComputeHash($bytes)); omittedPaths = $omitted }');
+    expect(script).toContain(
+      'ComputeHash($bytes)); confidential = $confidential; omittedPaths = $omitted }',
+    );
     expect(script).not.toContain('C:\\Users');
   });
 
@@ -1291,6 +1299,8 @@ const LOAD_WINFORMS = 'Add-Type -AssemblyName System.Windows.Forms';
  * `FileDrop` data, a `string[]`, as WinForms does.
  */
 const WINFORMS_STUB = `
+using System;
+using System.Collections.Generic;
 namespace System.Windows.Forms {
   public static class DataFormats {
     public static readonly string UnicodeText = "UnicodeText";
@@ -1300,14 +1310,35 @@ namespace System.Windows.Forms {
     public static readonly string FileDrop = "FileDrop";
   }
   public sealed class DataObject {
-    private readonly string[] files;
-    public DataObject(string[] files) { this.files = files; }
-    public string[] GetFormats(bool autoConvert) { return new[] { DataFormats.FileDrop }; }
-    public object GetData(string format) { return format == DataFormats.FileDrop ? files : null; }
+    private readonly Dictionary<string, object> entries;
+    private readonly HashSet<string> throwing;
+    public DataObject(Dictionary<string, object> entries, HashSet<string> throwing) {
+      this.entries = entries;
+      this.throwing = throwing;
+    }
+    public string[] GetFormats(bool autoConvert) {
+      var list = new List<string>(entries.Keys);
+      return list.ToArray();
+    }
+    public bool GetDataPresent(string format) { return entries.ContainsKey(format); }
+    public bool GetDataPresent(string format, bool autoConvert) { return entries.ContainsKey(format); }
+    public object GetData(string format) {
+      if (throwing.Contains(format)) throw new InvalidOperationException("simulated GetData failure");
+      object value;
+      return entries.TryGetValue(format, out value) ? value : null;
+    }
+    public object GetData(string format, bool autoConvert) { return GetData(format); }
   }
   public static class Clipboard {
     public static string[] Files = new string[0];
-    public static DataObject GetDataObject() { return new DataObject(Files); }
+    public static Dictionary<string, object> ExtraEntries = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+    public static HashSet<string> ThrowingFormats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public static bool IncludeFiles = true;
+    public static DataObject GetDataObject() {
+      var map = new Dictionary<string, object>(ExtraEntries, StringComparer.OrdinalIgnoreCase);
+      if (IncludeFiles) map[DataFormats.FileDrop] = Files;
+      return new DataObject(map, ThrowingFormats);
+    }
     public static System.Collections.Specialized.StringCollection GetFileDropList() {
       var list = new System.Collections.Specialized.StringCollection();
       list.AddRange(Files);
@@ -1317,18 +1348,20 @@ namespace System.Windows.Forms {
 }`;
 
 /**
- * The inspection and files-read scripts the backend generates, run end to end
- * under PowerShell 7 with only their WinForms load replaced by the stub, so the
- * shipped line-break filter and both "no path to list" branches run for real
- * rather than through a TypeScript model of them.
+ * The inspection, listing, and read scripts the backend generates, run end to
+ * end under PowerShell 7 with only their WinForms load replaced by the stub, so
+ * the shipped line-break filter, listTypes, and confidential marker logic run
+ * for real rather than through a TypeScript model of them.
  */
 describe.skipIf(!hasPwsh)(
-  'WindowsBackend — FileDrop scripts run under pwsh (skipped when pwsh is not on PATH)',
+  'WindowsBackend — FileDrop and confidential scripts run under pwsh (skipped when pwsh is not on PATH)',
   { timeout: 30_000 },
   () => {
     let dir = '';
     let stubPath = '';
     let dropList: readonly string[] = [];
+    let extraSetup = '';
+    let includeFiles = true;
     let backend: WindowsBackend;
 
     beforeAll(() => {
@@ -1355,6 +1388,9 @@ describe.skipIf(!hasPwsh)(
 
     beforeEach(() => {
       backend = new WindowsBackend();
+      dropList = [];
+      extraSetup = '';
+      includeFiles = true;
       vi.resetAllMocks();
       mockSpawn.mockImplementation(((command: string, args: readonly string[], options: object) => {
         const parts = (args.at(-1) ?? '').split(LOAD_WINFORMS);
@@ -1369,7 +1405,7 @@ describe.skipIf(!hasPwsh)(
               `[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(path).toString('base64')}'))`,
           )
           .join(', ');
-        const stubbed = `Add-Type -Path '${stubPath.replaceAll("'", "''")}'\n[System.Windows.Forms.Clipboard]::Files = [string[]]@(${files})${parts.join('')}`;
+        const stubbed = `Add-Type -Path '${stubPath.replaceAll("'", "''")}'\n[System.Windows.Forms.Clipboard]::IncludeFiles = $${includeFiles ? 'true' : 'false'}\n[System.Windows.Forms.Clipboard]::Files = [string[]]@(${files})\n${extraSetup}${parts.join('')}`;
         return actualChildProcess.spawn('pwsh', args.with(-1, stubbed), {
           ...options,
           env: PWSH_ENV,
@@ -1422,5 +1458,333 @@ describe.skipIf(!hasPwsh)(
         message: expect.stringMatching(/FileDrop/),
       });
     });
+
+    it('listTypes() returns GetFormats($false) for empty, single, and multiple formats under pwsh (#65)', async () => {
+      includeFiles = false;
+      await expect(backend.listTypes()).resolves.toEqual([]);
+
+      extraSetup = `[System.Windows.Forms.Clipboard]::ExtraEntries['UnicodeText'] = 'hi'\n`;
+      await expect(backend.listTypes()).resolves.toEqual(['UnicodeText']);
+
+      includeFiles = true;
+      dropList = ['C:\\a.txt'];
+      const multi = await backend.listTypes();
+      expect(multi.sort()).toEqual(['FileDrop', 'UnicodeText']);
+    });
+
+    it.each([
+      [
+        'ExcludeClipboardContentFromMonitorProcessing listed with null data',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['ExcludeClipboardContentFromMonitorProcessing'] = $null\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory zero DWORD in MemoryStream',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [System.IO.MemoryStream]::new([byte[]]@(0, 0, 0, 0))\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory zero DWORD in byte[]',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [byte[]]@(0, 0, 0, 0)\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory integer 0',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [int]0\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory null fails closed',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = $null\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory < 4 bytes fails closed',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [byte[]]@(1, 0)\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory unrecognized string fails closed',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = '1'\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory GetData throws fails closed',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [byte[]]@(1, 0, 0, 0)\n[void][System.Windows.Forms.Clipboard]::ThrowingFormats.Add('CanIncludeInClipboardHistory')\n`,
+        true,
+      ],
+      [
+        'CanIncludeInClipboardHistory non-zero DWORD (1) in MemoryStream is NOT confidential',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [System.IO.MemoryStream]::new([byte[]]@(1, 0, 0, 0))\n`,
+        false,
+      ],
+      [
+        'CanIncludeInClipboardHistory non-zero DWORD (1) in byte[] is NOT confidential',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [byte[]]@(1, 0, 0, 0)\n`,
+        false,
+      ],
+      [
+        'CanIncludeInClipboardHistory integer 1 is NOT confidential',
+        `[System.Windows.Forms.Clipboard]::ExtraEntries['CanIncludeInClipboardHistory'] = [int]1\n`,
+        false,
+      ],
+    ])(
+      '#64 confidential marker under pwsh: %s',
+      async (_label, markerSetup, expectedConfidential) => {
+        includeFiles = true;
+        dropList = ['C:\\secret.txt'];
+        extraSetup =
+          `[System.Windows.Forms.Clipboard]::ExtraEntries['UnicodeText'] = 'secret-val'\n` +
+          markerSetup;
+
+        const textRes = await backend.read('text', FULL);
+        expect(textRes.content.toString('utf8')).toBe('secret-val');
+        expect(Boolean(textRes.confidential)).toBe(expectedConfidential);
+
+        const filesRes = await backend.read('files', FULL);
+        expect(filesRes.content.toString('utf8')).toBe('C:\\secret.txt');
+        expect(Boolean(filesRes.confidential)).toBe(expectedConfidential);
+      },
+    );
   },
 );
+
+describe('WindowsBackend — AbortSignal and hung PowerShell termination (#63)', () => {
+  let backend: WindowsBackend;
+
+  beforeEach(() => {
+    backend = new WindowsBackend();
+    vi.resetAllMocks();
+  });
+
+  it('rejects immediately without spawning powershell.exe when already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(backend.inspect(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(backend.read('text', FULL, undefined, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.write('hi', 'text', controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.clear(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('kills a hung powershell.exe helper with SIGTERM and escalates to SIGKILL', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = scriptedSpawn(() => ({ hang: 'ignore-sigterm' }));
+      mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+      const controller = new AbortController();
+
+      const pending = backend.inspect(controller.signal);
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM']);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shares one AbortSignal across both calls of a two-call readHtml', async () => {
+    const controller = new AbortController();
+    const bigFragment = 'x'.repeat(70_000);
+    const cfHtml = buildCfHtml(bigFragment);
+    let callCount = 0;
+    let resolveSecondSpawn!: () => void;
+    const secondSpawned = new Promise<void>((resolve) => {
+      resolveSecondSpawn = resolve;
+    });
+
+    const fake = scriptedSpawn((_cmd, args) => {
+      callCount++;
+      const script = args.at(-1) ?? '';
+      if (callCount === 1) {
+        // First call returns the 64 KiB prefix; second call will hang and get aborted.
+        const prefix = cfHtml.subarray(
+          0,
+          Math.min(psInt(script, 'prefixLimit'), cfHtml.byteLength),
+        );
+        return {
+          stdout: JSON.stringify({
+            present: true,
+            total: cfHtml.byteLength,
+            dataEnd: cfHtml.byteLength,
+            sha256: sha256Of(cfHtml),
+            prefixBase64: prefix.toString('base64'),
+            contentBase64: '',
+          }),
+        };
+      }
+      resolveSecondSpawn();
+      return { hang: true };
+    });
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const readPromise = backend.read(
+      'html',
+      { offset: 66_000, limit: 100 },
+      undefined,
+      controller.signal,
+    );
+    await secondSpawned;
+    expect(fake.calls).toHaveLength(2);
+
+    controller.abort();
+    await expect(readPromise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fake.calls[1]?.killSignals).toEqual(['SIGTERM']);
+  });
+});
+
+describe('WindowsBackend — listTypes (#65) and confidential HTML/RTF/Image (#64)', () => {
+  let backend: WindowsBackend;
+
+  beforeEach(() => {
+    backend = new WindowsBackend();
+    vi.resetAllMocks();
+  });
+
+  it('listTypes() parses array, unwrapped single string, null, and empty output without calling GetData', async () => {
+    mockSpawn.mockReturnValueOnce(fakeChild({ stdout: '["UnicodeText","HTML Format"]' }));
+    await expect(backend.listTypes()).resolves.toEqual(['UnicodeText', 'HTML Format']);
+    const script = (mockSpawn.mock.calls[0]?.[1] as string[] | undefined)?.at(-1) ?? '';
+    expect(script).toContain('GetFormats($false)');
+    expect(script).not.toContain('GetData(');
+
+    mockSpawn.mockReturnValueOnce(fakeChild({ stdout: '"UnicodeText"' }));
+    await expect(backend.listTypes()).resolves.toEqual(['UnicodeText']);
+
+    for (const empty of ['', 'null', '[]']) {
+      mockSpawn.mockReturnValueOnce(fakeChild({ stdout: empty }));
+      await expect(backend.listTypes()).resolves.toEqual([]);
+    }
+
+    for (const bad of ['not json', '{"a":1}', '[123]']) {
+      mockSpawn.mockReturnValueOnce(fakeChild({ stdout: bad }));
+      await expect(backend.listTypes()).rejects.toMatchObject({
+        _inspectUnreadable: true,
+        platform: 'Windows',
+      });
+    }
+  });
+
+  it('readHtml propagates confidential: true across single-call and two-call reads', async () => {
+    const cfHtml = buildCfHtml('<p>secret</p>');
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        stdout: JSON.stringify({
+          present: true,
+          total: cfHtml.byteLength,
+          dataEnd: cfHtml.byteLength,
+          sha256: sha256Of(cfHtml),
+          confidential: true,
+          prefixBase64: cfHtml.toString('base64'),
+          contentBase64: '',
+        }),
+      }),
+    );
+    const res = await backend.read('html', FULL);
+    expect(res.confidential).toBe(true);
+    expect(res.content.toString('utf8')).toBe('<p>secret</p>');
+    const script = (mockSpawn.mock.calls[0]?.[1] as string[] | undefined)?.at(-1) ?? '';
+    expect(script).toContain('ExcludeClipboardContentFromMonitorProcessing');
+    expect(script).toContain('CanIncludeInClipboardHistory');
+  });
+
+  it.each(['rtf', 'image'] as const)(
+    'read(%s) checks confidential markers in the same GetDataObject run and propagates confidential: true',
+    async (format) => {
+      mockSpawn.mockReturnValueOnce(
+        fakeChild({
+          stdout: JSON.stringify({
+            present: true,
+            total: 3,
+            contentBase64: Buffer.from('abc').toString('base64'),
+            revision: sha256Of(Buffer.from('abc')),
+            confidential: true,
+          }),
+        }),
+      );
+      const res = await backend.read(format, FULL);
+      expect(res.confidential).toBe(true);
+      const script = (mockSpawn.mock.calls[0]?.[1] as string[] | undefined)?.at(-1) ?? '';
+      expect(script).toContain('ExcludeClipboardContentFromMonitorProcessing');
+      expect(script).toContain('CanIncludeInClipboardHistory');
+    },
+  );
+});
+
+describe('WindowsBackend — readRaw (#67)', () => {
+  let backend: WindowsBackend;
+
+  beforeEach(() => {
+    backend = new WindowsBackend();
+    vi.resetAllMocks();
+  });
+
+  it('passes type via stdin JSON with zero script interpolation and propagates encoding and confidential', async () => {
+    const rawType = `Custom' "$(calc)" \`format\`\n:1`;
+    const fake = scriptedSpawn(() => ({
+      stdout: JSON.stringify({
+        present: true,
+        total: 5,
+        contentBase64: Buffer.from('hello').toString('base64'),
+        revision: sha256Of(Buffer.from('hello')),
+        encoding: 'utf-8',
+        confidential: true,
+      }),
+    }));
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+
+    const res = await backend.readRaw(rawType, FULL);
+    expect(res).toEqual({
+      type: rawType,
+      encoding: 'utf-8',
+      content: Buffer.from('hello'),
+      totalByteSize: 5,
+      revision: sha256Of(Buffer.from('hello')),
+      itemCount: 1,
+      confidential: true,
+    });
+
+    expect(fake.calls[0]?.stdin).toBeDefined();
+    expect(JSON.parse(fake.calls[0]!.stdin!.toString('utf8'))).toEqual({ type: rawType });
+    const script = fake.calls[0]?.args.at(-1) ?? '';
+    expect(script).not.toContain(rawType);
+    expect(script).toContain('GetFormats($false)');
+    expect(script).toContain('-ccontains');
+    expect(script).toContain('GetData($rawType, $false)');
+    expect(script).toContain('[System.IO.MemoryStream]');
+    expect(script).toContain('[System.IO.Stream]');
+    expect(script).toContain('ExcludeClipboardContentFromMonitorProcessing');
+    expect(script).toContain('GetCharCount($bytes)');
+  });
+
+  it('rejects item > 0 as format_unavailable without spawning PowerShell', async () => {
+    await expect(backend.readRaw('Text', FULL, 1)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+      platform: 'Windows',
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing encoding in envelope as SerializationError', async () => {
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        stdout: JSON.stringify({
+          present: true,
+          total: 2,
+          contentBase64: Buffer.from('hi').toString('base64'),
+          revision: sha256Of(Buffer.from('hi')),
+        }),
+      }),
+    );
+    await expect(backend.readRaw('Custom', FULL)).rejects.toThrow(/unreadable response/);
+  });
+});

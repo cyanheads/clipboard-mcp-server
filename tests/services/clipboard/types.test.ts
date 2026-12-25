@@ -4,16 +4,23 @@
  * @module tests/services/clipboard/types.test
  */
 
-import { describe, expect, it } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  abortReason,
+  attachAbortKill,
   buildInspectResult,
   type ClipboardFormat,
   clipboardOutcome,
   inspectUnreadable,
+  isAbortOrTimeout,
   isClipboardOutcome,
   isInspectUnreadable,
+  KILL_GRACE_MS,
   parseNativeTypeEntries,
   parseRangedReadEnvelope,
+  toRawReadResult,
   toReadResult,
 } from '@/services/clipboard/types.js';
 
@@ -349,5 +356,188 @@ describe('toReadResult — items (#57, #59)', () => {
     expect(
       toReadResult('image', { ...window, width: 13, height: 7 }, { itemCount: 1 }),
     ).toMatchObject({ width: 13, height: 7 });
+  });
+
+  it('carries confidential: true from the ranged envelope and omits it when false or absent (#64)', () => {
+    const rawTrue = JSON.stringify({
+      present: true,
+      total: 3,
+      contentBase64: 'YWJj',
+      revision: '7',
+      confidential: true,
+    });
+    const winTrue = parseRangedReadEnvelope(rawTrue, 'macOS', 'Text');
+    expect(winTrue.confidential).toBe(true);
+    expect(toReadResult('text', winTrue, { itemCount: 1 }).confidential).toBe(true);
+
+    const rawFalse = JSON.stringify({
+      present: true,
+      total: 3,
+      contentBase64: 'YWJj',
+      revision: '7',
+      confidential: false,
+    });
+    const winFalse = parseRangedReadEnvelope(rawFalse, 'Windows', 'Text');
+    expect(winFalse).not.toHaveProperty('confidential');
+    expect(toReadResult('text', winFalse, { itemCount: 1 })).not.toHaveProperty('confidential');
+
+    for (const bad of ['yes', 1, null]) {
+      const rawBad = JSON.stringify({
+        present: true,
+        total: 3,
+        contentBase64: 'YWJj',
+        revision: '7',
+        confidential: bad,
+      });
+      expect(() => parseRangedReadEnvelope(rawBad, 'macOS', 'Text')).toThrow(
+        expect.objectContaining({ code: -32070 }),
+      );
+    }
+  });
+});
+
+describe('clipboard_timeout and subprocess abort helpers (#63)', () => {
+  it('builds clipboard_timeout outcomes with optional previousContent', () => {
+    const plain = clipboardOutcome('macOS', 'timed out', { category: 'clipboard_timeout' });
+    expect(isClipboardOutcome(plain)).toBe(true);
+    expect(plain.category).toBe('clipboard_timeout');
+    expect(plain).not.toHaveProperty('previousContent');
+    expect(isAbortOrTimeout(plain)).toBe(true);
+
+    const withPrev = clipboardOutcome('Linux X11', 'write timed out', {
+      category: 'clipboard_timeout',
+      previousContent: 'saved note',
+    });
+    expect(withPrev).toMatchObject({
+      category: 'clipboard_timeout',
+      previousContent: 'saved note',
+    });
+  });
+
+  it('normalizes abortReason across Error, string, and default reasons', () => {
+    const c1 = new AbortController();
+    const custom = new Error('caller cancelled');
+    c1.abort(custom);
+    expect(abortReason(c1.signal)).toBe(custom);
+
+    const c2 = new AbortController();
+    c2.abort('stopped');
+    expect(abortReason(c2.signal)).toMatchObject({ name: 'AbortError', message: 'stopped' });
+
+    const c3 = new AbortController();
+    c3.abort();
+    expect(abortReason(c3.signal).name).toBe('AbortError');
+    expect(isAbortOrTimeout(abortReason(c3.signal))).toBe(true);
+  });
+
+  it('attachAbortKill sends SIGTERM, escalates to SIGKILL after grace if hung, and clears timer on close', async () => {
+    vi.useFakeTimers();
+    try {
+      const makeChild = () => {
+        const child = new EventEmitter() as EventEmitter & {
+          exitCode: number | null;
+          kill: ReturnType<typeof vi.fn>;
+          signalCode: NodeJS.Signals | null;
+          stderr: { destroy: ReturnType<typeof vi.fn> };
+          stdin: { destroy: ReturnType<typeof vi.fn> };
+          stdout: { destroy: ReturnType<typeof vi.fn> };
+        };
+        child.exitCode = null;
+        child.signalCode = null;
+        child.kill = vi.fn().mockReturnValue(true);
+        child.stdin = { destroy: vi.fn() };
+        child.stdout = { destroy: vi.fn() };
+        child.stderr = { destroy: vi.fn() };
+        return child;
+      };
+
+      // Case 1: Hung child ignores SIGTERM -> escalates to SIGKILL after KILL_GRACE_MS.
+      const hung = makeChild();
+      const c1 = new AbortController();
+      const onAbort1 = vi.fn();
+      attachAbortKill(hung as unknown as ChildProcess, c1.signal, onAbort1);
+      c1.abort();
+      expect(hung.kill).toHaveBeenCalledTimes(1);
+      expect(hung.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(hung.stdin.destroy).toHaveBeenCalledTimes(1);
+      expect(hung.stdout.destroy).toHaveBeenCalledTimes(1);
+      expect(hung.stderr.destroy).toHaveBeenCalledTimes(1);
+      expect(onAbort1).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(hung.kill).toHaveBeenCalledTimes(2);
+      expect(hung.kill).toHaveBeenLastCalledWith('SIGKILL');
+
+      // Case 2: Cooperative child exits on SIGTERM -> grace timer cleared, SIGKILL never sent.
+      const polite = makeChild();
+      const c2 = new AbortController();
+      attachAbortKill(polite as unknown as ChildProcess, c2.signal, vi.fn());
+      c2.abort();
+      expect(polite.kill).toHaveBeenCalledWith('SIGTERM');
+      polite.emit('close', null, 'SIGTERM');
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS * 2);
+      expect(polite.kill).toHaveBeenCalledTimes(1);
+
+      // Case 3: Settled child detaches abort listener -> later abort never kills it.
+      const settled = makeChild();
+      const c3 = new AbortController();
+      const onAbort3 = vi.fn();
+      const detach = attachAbortKill(settled as unknown as ChildProcess, c3.signal, onAbort3);
+      detach();
+      c3.abort();
+      expect(settled.kill).not.toHaveBeenCalled();
+      expect(onAbort3).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('parseRangedReadEnvelope and toRawReadResult (#67)', () => {
+  it('accepts utf-8 and base64 encoding fields and rejects invalid encoding values', () => {
+    for (const encoding of ['utf-8', 'base64'] as const) {
+      const win = parseRangedReadEnvelope(
+        JSON.stringify({
+          present: true,
+          total: 3,
+          contentBase64: Buffer.from('abc').toString('base64'),
+          revision: 'r1',
+          itemCount: 2,
+          encoding,
+          confidential: true,
+        }),
+        'macOS',
+        'com.example.raw',
+      );
+      expect(win.encoding).toBe(encoding);
+      const rawRes = toRawReadResult(
+        'com.example.raw',
+        { ...win, encoding },
+        { itemCount: 2, itemScope: 'pasteboard' },
+      );
+      expect(rawRes).toEqual({
+        type: 'com.example.raw',
+        encoding,
+        content: Buffer.from('abc'),
+        totalByteSize: 3,
+        revision: 'r1',
+        itemCount: 2,
+        itemScope: 'pasteboard',
+        confidential: true,
+      });
+    }
+
+    expect(() =>
+      parseRangedReadEnvelope(
+        JSON.stringify({
+          present: true,
+          total: 3,
+          contentBase64: Buffer.from('abc').toString('base64'),
+          revision: 'r1',
+          encoding: 'ascii',
+        }),
+        'Windows',
+        'CustomFormat',
+      ),
+    ).toThrow(/unreadable response/);
   });
 });

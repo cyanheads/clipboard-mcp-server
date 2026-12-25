@@ -3,6 +3,7 @@
  * @module tests/tools/clipboard-read.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
@@ -20,7 +21,7 @@ import type {
   ReadResult,
 } from '@/services/clipboard/types.js';
 import { clipboardOutcome, inspectUnreadable } from '@/services/clipboard/types.js';
-import { REAL_PNG_13x7 } from '../services/clipboard/png-fixtures.js';
+import { buildPng, buildSolidPng, REAL_PNG_13x7 } from '../services/clipboard/png-fixtures.js';
 
 vi.mock('@/services/clipboard/clipboard-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/clipboard/clipboard-service.js')>();
@@ -1272,7 +1273,7 @@ describe('clipboardRead — representationId (#38)', () => {
   });
 
   const RECOVERY =
-    'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format or item. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item on every slice.';
+    'The value being read is not the one the earlier slices came from: another application copied after an earlier slice or during this call, or this continuation named a different format, item, maxDimension, or type. Discard the bytes read so far and restart at offset 0 without representationId, passing the same item, maxDimension, and type on every slice.';
 
   it('declares representation_changed as a Conflict with the ruled recovery', () => {
     const entry = clipboardRead.errors?.find((e) => e.reason === 'representation_changed');
@@ -1765,5 +1766,623 @@ describe('clipboardRead — files (#59)', () => {
     expect(error).toMatchObject({
       data: { reason: 'content_too_large', format: 'files', limit: SIZE_LIMITS.READ_TEXT },
     });
+  });
+});
+
+describe('clipboardRead — clipboard_timeout and shared auto deadline (#63)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('declares clipboard_timeout as retryable Timeout directing to copy again or clipboard_write', () => {
+    const entry = clipboardRead.errors?.find((e) => e.reason === 'clipboard_timeout');
+    expect(entry?.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(entry?.retryable).toBe(true);
+    expect(entry?.recovery).toMatch(/copy/i);
+    expect(entry?.recovery).toMatch(/clipboard_write/);
+  });
+
+  it('auto stops immediately on clipboard_timeout and on caller abort without trying the next format', async () => {
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(
+        clipboardOutcome('macOS', 'Reading image timed out.', { category: 'clipboard_timeout' }),
+      );
+    mockGetService.mockReturnValueOnce({
+      inspect: vi.fn().mockResolvedValueOnce({
+        primaryFormat: 'image',
+        availableFormats: ['text', 'image'],
+        itemCount: 1,
+        rawTypes: [],
+      }),
+      read,
+    } as unknown as ReturnType<typeof getClipboardService>);
+
+    const ctx = createMockContext({ errors: clipboardRead.errors });
+    await expect(
+      clipboardRead.handler(clipboardRead.input.parse({ format: 'auto' }), ctx),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: {
+        reason: 'clipboard_timeout',
+        retryable: true,
+        platform: 'macOS',
+        recovery: { hint: expect.stringMatching(/clipboard_write/) },
+      },
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares one 20 s AbortSignal.timeout across inspect and fallback reads in auto mode', async () => {
+    const timeouts: Array<{ controller: AbortController; ms: number }> = [];
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      timeouts.push({ controller, ms });
+      return controller.signal;
+    });
+    try {
+      let resolveTextStarted!: () => void;
+      const textStarted = new Promise<void>((resolve) => {
+        resolveTextStarted = resolve;
+      });
+      const backend: ClipboardBackend = {
+        platform: 'macOS',
+        inspect: vi.fn().mockResolvedValue({
+          primaryFormat: 'image',
+          availableFormats: ['text', 'image'],
+          itemCount: 1,
+          rawTypes: [],
+        }),
+        listTypes: vi.fn(),
+        read: vi.fn((format, _r, _i, signal?: AbortSignal) => {
+          if (format === 'image') {
+            return Promise.reject(
+              clipboardOutcome('macOS', 'Image absent', { category: 'format_unavailable' }),
+            );
+          }
+          resolveTextStarted();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }),
+        readRaw: vi.fn(),
+        write: vi.fn(),
+        clear: vi.fn(),
+      };
+      mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+
+      const ctx = createMockContext({ errors: clipboardRead.errors });
+      const call = clipboardRead.handler(clipboardRead.input.parse({ format: 'auto' }), ctx);
+      await textStarted;
+
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]?.ms).toBe(20_000);
+      timeouts[0]?.controller.abort(new DOMException('timed out', 'TimeoutError'));
+
+      await expect(call).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'clipboard_timeout', retryable: true },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('clipboardRead — confidential notice (#64)', () => {
+  const CONFIDENTIAL_NOTICE = 'The clipboard content was marked confidential by its source.';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ['text', Buffer.from('secret-text')],
+    ['html', Buffer.from('<b>secret</b>')],
+    ['rtf', Buffer.from('{\\rtf1 secret}')],
+    ['image', REAL_PNG_13x7],
+    ['files', Buffer.from('/tmp/secret.txt')],
+  ] as const)(
+    'returns content and emits the confidential notice on both surfaces for %s',
+    async (format, payload) => {
+      mockGetService.mockReturnValueOnce({
+        inspect: vi.fn(),
+        read: vi.fn().mockResolvedValueOnce(
+          asRangedRead({
+            format,
+            content: payload,
+            confidential: true as const,
+            ...(format === 'image' && { width: 13, height: 7 }),
+          }),
+        ),
+      } as unknown as ReturnType<typeof getClipboardService>);
+
+      const result = await runToolContract(clipboardRead, { format });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        format,
+        content: format === 'image' ? payload.toString('base64') : payload.toString('utf8'),
+        notice: CONFIDENTIAL_NOTICE,
+      });
+      expect(result.structuredContent).not.toHaveProperty('confidential');
+      expect(contentText(result)).toContain(CONFIDENTIAL_NOTICE);
+    },
+  );
+
+  it('composes confidential notice alongside multi-item and omitted-paths notices in one notice', async () => {
+    mockGetService.mockReturnValueOnce({
+      inspect: vi.fn(),
+      read: vi.fn().mockResolvedValueOnce(
+        asRangedRead({
+          format: 'files' as const,
+          content: Buffer.from('/a'),
+          itemCount: 3,
+          itemScope: 'all' as const,
+          omittedPaths: 1,
+          confidential: true as const,
+        }),
+      ),
+    } as unknown as ReturnType<typeof getClipboardService>);
+
+    const result = await runToolContract(clipboardRead, { format: 'files' });
+    const expected = `${CONFIDENTIAL_NOTICE} The clipboard holds 3 items; this "files" read lists every item's paths, in item order. Pass item (0 to 2) to read one item alone. 1 copied path contains a line break or bytes that are not UTF-8, which one-path-per-line UTF-8 content cannot hold, so it is left out.`;
+    expect(result.structuredContent).toMatchObject({ notice: expected });
+    expect(contentText(result)).toContain(expected);
+  });
+
+  it('documents confidential content in enrichment.notice description', () => {
+    expect(clipboardRead.enrichment?.notice.description).toMatch(/confidential/i);
+  });
+});
+
+describe('clipboardRead — blank optional format (#68)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('resolves { format: "" } to "auto" in input.parse and runToolContract, and keeps format: null working', async () => {
+    expect(clipboardRead.input.parse({ format: '' }).format).toBe('auto');
+
+    for (const rawInput of [{ format: '' }, { format: null }] as const) {
+      const inspect = vi.fn().mockResolvedValueOnce({
+        primaryFormat: 'text' as const,
+        availableFormats: ['text' as const],
+        itemCount: 1,
+        rawTypes: [{ type: 'public.utf8-plain-text', bytes: 2 }],
+      });
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce(
+          asRangedRead({ format: 'text' as const, content: Buffer.from('ok') }),
+        );
+      mockGetService.mockReturnValueOnce({
+        inspect,
+        read,
+      } as unknown as ReturnType<typeof getClipboardService>);
+
+      const result = await runToolContract(clipboardRead, rawInput as Record<string, unknown>);
+      expect(result.isError, JSON.stringify(rawInput)).toBeFalsy();
+      expect(inspect).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({ format: 'text', content: 'ok' });
+    }
+  });
+
+  it.each(['   ', 'TEXT', 'markdown', 123])('still rejects invalid format value %j', (invalid) => {
+    expect(() => clipboardRead.input.parse({ format: invalid })).toThrow();
+  });
+
+  it('preserves input.shape.format.description (without mentioning "") and advertised JSON Schema', () => {
+    const desc = clipboardRead.input.shape.format.description;
+    expect(desc).toBeDefined();
+    expect(desc).not.toContain('""');
+
+    const advertised = z.toJSONSchema(clipboardRead.input);
+    const baseline = z.toJSONSchema(
+      z.object({
+        format: z
+          .enum(['text', 'html', 'rtf', 'image', 'files', 'auto'])
+          .default('auto')
+          .describe(desc ?? ''),
+      }),
+    );
+    expect((advertised.properties as Record<string, unknown>).format).toStrictEqual(
+      (baseline.properties as Record<string, unknown>).format,
+    );
+  });
+});
+
+describe('clipboardRead — maxDimension image scaling (#66)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([0, -1, 1.5, '128'])('rejects invalid maxDimension %j at schema validation', (bad) => {
+    expect(() => clipboardRead.input.parse({ format: 'image', maxDimension: bad })).toThrow();
+  });
+
+  it('downscales image, attaches image block, omits scaledFrom from structuredContent, and composes scaling notice', async () => {
+    const src = buildSolidPng(160, 80);
+    const backend: ClipboardBackend = {
+      platform: 'macOS',
+      inspect: vi.fn(),
+      listTypes: vi.fn(),
+      read: vi.fn().mockResolvedValue({
+        format: 'image',
+        content: src,
+        totalByteSize: src.byteLength,
+        revision: 'rev-img',
+        itemCount: 2,
+        itemScope: 'first',
+        width: 160,
+        height: 80,
+        confidential: true,
+      }),
+      readRaw: vi.fn(),
+      write: vi.fn(),
+      clear: vi.fn(),
+    };
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+
+    const res = await runToolContract(clipboardRead, { format: 'image', maxDimension: 64 });
+    expect(res.isError).toBeFalsy();
+    const sc = res.structuredContent as Record<string, unknown>;
+    expect(sc).toMatchObject({
+      format: 'image',
+      width: 64,
+      height: 32,
+      complete: true,
+      representationId: 'image@64:rev-img',
+    });
+    expect(sc).not.toHaveProperty('scaledFrom');
+    expect(sc).not.toHaveProperty('type');
+    expect(sc).not.toHaveProperty('encoding');
+    expect(String(sc.notice)).toContain(
+      'The clipboard content was marked confidential by its source.',
+    );
+    expect(String(sc.notice)).toContain('Image scaled from 160×80 to 64×32.');
+    expect(String(sc.notice)).toContain('The clipboard holds 2 items;');
+
+    const imgBlock = res.content.find((b) => b.type === 'image');
+    expect(imgBlock).toMatchObject({ type: 'image', mimeType: 'image/png' });
+  });
+
+  it('fails representation_changed when maxDimension changes or is dropped across continuations', async () => {
+    const src = buildSolidPng(120, 60);
+    const makeBackend = (): ClipboardBackend => ({
+      platform: 'macOS',
+      inspect: vi.fn(),
+      listTypes: vi.fn(),
+      read: vi.fn().mockResolvedValue({
+        format: 'image',
+        content: src,
+        totalByteSize: src.byteLength,
+        revision: 'rev-1',
+        itemCount: 1,
+        width: 120,
+        height: 60,
+      }),
+      readRaw: vi.fn(),
+      write: vi.fn(),
+      clear: vi.fn(),
+    });
+
+    mockGetService.mockReturnValueOnce(new ClipboardService(makeBackend()));
+    const slice0 = await runToolContract(clipboardRead, {
+      format: 'image',
+      maxDimension: 60,
+      offset: 0,
+      limit: 32,
+    });
+    const repId = (slice0.structuredContent as { representationId: string }).representationId;
+    expect(repId).toBe('image@60:rev-1');
+
+    // Dropping maxDimension fails representation_changed.
+    mockGetService.mockReturnValueOnce(new ClipboardService(makeBackend()));
+    const dropped = await runToolContract(clipboardRead, {
+      format: 'image',
+      offset: 32,
+      limit: 32,
+      representationId: repId,
+    });
+    expect(dropped.isError).toBe(true);
+    expect(
+      (dropped.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('representation_changed');
+
+    // Changing maxDimension fails representation_changed.
+    mockGetService.mockReturnValueOnce(new ClipboardService(makeBackend()));
+    const changed = await runToolContract(clipboardRead, {
+      format: 'image',
+      maxDimension: 40,
+      offset: 32,
+      limit: 32,
+      representationId: repId,
+    });
+    expect(changed.isError).toBe(true);
+    expect(
+      (changed.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
+    ).toBe('representation_changed');
+  });
+
+  it('auto falls through undecodable PNG when maxDimension is set', async () => {
+    const backend: ClipboardBackend = {
+      platform: 'Linux X11',
+      inspect: vi.fn().mockResolvedValue({
+        primaryFormat: 'image',
+        availableFormats: ['text', 'image'],
+        itemCount: 1,
+        rawTypes: [
+          { type: 'image/png', bytes: 10 },
+          { type: 'UTF8_STRING', bytes: 5 },
+        ],
+      }),
+      listTypes: vi.fn(),
+      read: vi.fn().mockImplementation(async (format: ClipboardFormat) => {
+        if (format === 'image') {
+          return {
+            format: 'image',
+            content: Buffer.from('not-a-png!'),
+            totalByteSize: 10,
+            revision: 'r1',
+            itemCount: 1,
+          };
+        }
+        return {
+          format: 'text',
+          content: Buffer.from('hello'),
+          totalByteSize: 5,
+          revision: 'r1',
+          itemCount: 1,
+        };
+      }),
+      readRaw: vi.fn(),
+      write: vi.fn(),
+      clear: vi.fn(),
+    };
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+
+    const res = await runToolContract(clipboardRead, { format: 'auto', maxDimension: 128 });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      format: 'text',
+      content: 'hello',
+      representationId: 'text:r1',
+    });
+  });
+
+  it('tailors content_too_large recovery for static contract, >64 MP, >64 MiB source, and >5 MiB scaled result', async () => {
+    const staticHint =
+      clipboardRead.errors?.find((e) => e.reason === 'content_too_large')?.recovery ?? '';
+    expect(staticHint).toMatch(/maxDimension/);
+    expect(staticHint.indexOf('maxDimension')).toBeLessThan(staticHint.indexOf('offset: 0'));
+
+    const pixelBackend: ClipboardBackend = {
+      platform: 'macOS',
+      inspect: vi.fn(),
+      listTypes: vi.fn(),
+      read: vi.fn().mockResolvedValue({
+        format: 'image',
+        content: buildPng(8001, 8000),
+        totalByteSize: 100,
+        revision: 'r1',
+        itemCount: 1,
+      }),
+      readRaw: vi.fn(),
+      write: vi.fn(),
+      clear: vi.fn(),
+    };
+    mockGetService.mockReturnValueOnce(new ClipboardService(pixelBackend));
+    const pixelErr = await runToolContract(clipboardRead, { format: 'image', maxDimension: 128 });
+    expect(pixelErr.isError).toBe(true);
+    expect(pixelErr.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringMatching(/64,008,000 pixels/),
+        data: {
+          reason: 'content_too_large',
+          pixels: 64_008_000,
+          pixelLimit: 64_000_000,
+          recovery: { hint: expect.stringMatching(/save the image as a file/i) },
+        },
+      },
+    });
+
+    const sourceBytesErr = Object.assign(new Error('content_too_large'), {
+      _contentTooLarge: true as const,
+      bytes: 70 * 1024 * 1024,
+      limit: 64 * 1024 * 1024,
+      format: 'image',
+      scaleCap: 'source_bytes' as const,
+    });
+    mockGetService.mockReturnValueOnce({
+      read: vi.fn().mockRejectedValueOnce(sourceBytesErr),
+    } as unknown as ReturnType<typeof getClipboardService>);
+    const srcErr = await runToolContract(clipboardRead, { format: 'image', maxDimension: 128 });
+    expect(srcErr.isError).toBe(true);
+    expect(srcErr.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'content_too_large',
+          recovery: { hint: expect.stringMatching(/64 MiB.*save the image as a file/i) },
+        },
+      },
+    });
+
+    const scaledBytesErr = Object.assign(new Error('content_too_large'), {
+      _contentTooLarge: true as const,
+      bytes: 6 * 1024 * 1024,
+      limit: SIZE_LIMITS.READ_IMAGE,
+      format: 'image',
+      scaleCap: 'scaled_bytes' as const,
+    });
+    mockGetService.mockReturnValueOnce({
+      read: vi.fn().mockRejectedValueOnce(scaledBytesErr),
+    } as unknown as ReturnType<typeof getClipboardService>);
+    const scErr = await runToolContract(clipboardRead, { format: 'image', maxDimension: 4000 });
+    expect(scErr.isError).toBe(true);
+    expect(scErr.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringMatching(/^Scaled clipboard image is/),
+        data: {
+          reason: 'content_too_large',
+          recovery: { hint: expect.stringMatching(/smaller maxDimension/i) },
+        },
+      },
+    });
+
+    const unscaledBytesErr = Object.assign(new Error('content_too_large'), {
+      _contentTooLarge: true as const,
+      bytes: 6 * 1024 * 1024,
+      limit: SIZE_LIMITS.READ_IMAGE,
+      format: 'image',
+      scaleCap: 'unscaled_bytes' as const,
+    });
+    mockGetService.mockReturnValueOnce({
+      read: vi.fn().mockRejectedValueOnce(unscaledBytesErr),
+    } as unknown as ReturnType<typeof getClipboardService>);
+    const unscErr = await runToolContract(clipboardRead, { format: 'image', maxDimension: 4000 });
+    expect(unscErr.isError).toBe(true);
+    expect(unscErr.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringMatching(/^Clipboard image is/),
+        data: {
+          reason: 'content_too_large',
+          recovery: {
+            hint: expect.stringMatching(/already within.*maxDimension.*smaller maxDimension/i),
+          },
+        },
+      },
+    });
+  });
+});
+
+describe('clipboardRead — raw type reads (#67)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('treats blank type: "" as omitted, allows { type, format: "" | "auto" }, and rejects { type, format: "text" }', async () => {
+    expect(clipboardRead.input.parse({ type: '' })).toMatchObject({
+      format: 'auto',
+      type: undefined,
+    });
+    expect(clipboardRead.input.parse({ type: 'public.vcard', format: '' })).toMatchObject({
+      format: 'auto',
+      type: 'public.vcard',
+    });
+    expect(clipboardRead.input.parse({ type: 'public.vcard', format: 'auto' })).toMatchObject({
+      format: 'auto',
+      type: 'public.vcard',
+    });
+    expect(() => clipboardRead.input.parse({ type: 'public.vcard', format: 'text' })).toThrow(
+      /Cannot combine type/,
+    );
+
+    // Direct handler guard also rejects explicit format with type.
+    const ctx = createMockContext({ errors: clipboardRead.errors });
+    await expect(
+      clipboardRead.handler({ format: 'text', type: 'public.vcard' }, ctx),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+  });
+
+  it('reads UTF-8 and base64 raw types, ignores maxDimension, formats type safely, and emits reassembly guidance on partial base64 slices', async () => {
+    const rawBin = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe]);
+    const weirdType = 'org.example.`tick`\nline2';
+    const backend: ClipboardBackend = {
+      platform: 'macOS',
+      inspect: vi.fn(),
+      listTypes: vi.fn(),
+      read: vi.fn(),
+      readRaw: vi.fn().mockImplementation(async (type: string, range: ByteRange) => {
+        if (type === 'org.chromium.source-url') {
+          const data = Buffer.from('https://example.com/a', 'utf8');
+          return {
+            type,
+            encoding: 'utf-8' as const,
+            content: data.subarray(range.offset, range.offset + range.limit),
+            totalByteSize: data.byteLength,
+            revision: '10',
+            itemCount: 2,
+            itemScope: 'pasteboard' as const,
+          };
+        }
+        return {
+          type,
+          encoding: 'base64' as const,
+          content: rawBin.subarray(range.offset, range.offset + range.limit),
+          totalByteSize: rawBin.byteLength,
+          revision: '11',
+          itemCount: 1,
+        };
+      }),
+      write: vi.fn(),
+      clear: vi.fn(),
+    };
+
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+    const urlRes = await runToolContract(clipboardRead, {
+      type: 'org.chromium.source-url',
+      maxDimension: 128,
+    });
+    expect(urlRes.isError).toBeFalsy();
+    expect(urlRes.structuredContent).toMatchObject({
+      format: 'raw',
+      type: 'org.chromium.source-url',
+      encoding: 'utf-8',
+      content: 'https://example.com/a',
+      representationId: `raw:${Buffer.from('org.chromium.source-url', 'utf8').toString('base64url')}:10`,
+      notice: expect.stringMatching(/pasteboard-level data/),
+    });
+    const urlText = contentText(urlRes);
+    expect(urlText).toContain('**Format:** raw');
+    expect(urlText).toContain('**Type:** `org.chromium.source-url`');
+    expect(urlText).toContain('**Encoding:** utf-8');
+    expect(urlText).not.toContain('**Byte range:**');
+
+    // Partial base64 slice with newline + backtick in type name.
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+    const binSlice0 = await runToolContract(clipboardRead, {
+      type: weirdType,
+      offset: 0,
+      limit: 4,
+    });
+    expect(binSlice0.isError).toBeFalsy();
+    const sc0 = binSlice0.structuredContent as {
+      content: string;
+      nextOffset: number;
+      representationId: string;
+    };
+    const text0 = contentText(binSlice0);
+    expect(text0).toContain('**Type:**');
+    expect(text0).toContain(JSON.stringify(weirdType));
+    expect(text0).toContain('**Encoding:** base64');
+    expect(text0).toContain('**Byte range:** bytes 0 through 3');
+    expect(text0).toMatch(/Base64-decode each chunk separately/);
+
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+    const binSlice1 = await runToolContract(clipboardRead, {
+      type: weirdType,
+      offset: sc0.nextOffset,
+      limit: 4,
+      representationId: sc0.representationId,
+    });
+    expect(binSlice1.isError).toBeFalsy();
+    const sc1 = binSlice1.structuredContent as { complete: boolean; content: string };
+    expect(sc1.complete).toBe(true);
+    const rebuilt = Buffer.concat([
+      Buffer.from(sc0.content, 'base64'),
+      Buffer.from(sc1.content, 'base64'),
+    ]);
+    expect(rebuilt.equals(rawBin)).toBe(true);
+
+    // Past-end empty slice on binary raw type must not emit an inverted byte range.
+    mockGetService.mockReturnValueOnce(new ClipboardService(backend));
+    const pastEnd = await runToolContract(clipboardRead, {
+      type: weirdType,
+      offset: 99,
+      limit: 4,
+    });
+    const pastText = contentText(pastEnd);
+    expect(pastText).not.toContain('**Byte range:**');
   });
 });

@@ -78,7 +78,7 @@ export const clipboardInspect = tool('clipboard_inspect', {
           .describe('A single pasteboard type entry with its identifier and byte size.'),
       )
       .describe(
-        'Every type the platform lists, including translations it can supply, with byte sizes where measured. Useful for debugging or understanding exactly what was copied.',
+        "Every type the platform lists, including translations it can supply, with byte sizes where measured. Pass a readable entry's type to clipboard_read({ type }) to read its raw representation directly (Linux refuses five ICCCM control targets; Windows reads string, byte-array, and stream formats only).",
       ),
   }),
   errors: [
@@ -96,6 +96,14 @@ export const clipboardInspect = tool('clipboard_inspect', {
       recovery:
         'Install the clipboard helper (Linux X11: apt install xclip; Wayland: apt install wl-clipboard; Windows: PowerShell 5.1+), or run the server inside the desktop session so DISPLAY or WAYLAND_DISPLAY names a live display, then retry.',
     },
+    {
+      reason: 'clipboard_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'The application owning the clipboard did not respond before the 20-second deadline.',
+      recovery:
+        'The application owning the clipboard did not respond in time. Copy the content again from the source application, or replace the clipboard with clipboard_write, then retry.',
+    },
   ],
 
   async handler(_input, ctx) {
@@ -112,11 +120,19 @@ export const clipboardInspect = tool('clipboard_inspect', {
           ...ctx.recoveryFor('inspect_unreadable'),
         });
       }
-      if (isClipboardOutcome(err) && err.category === 'clipboard_unavailable') {
-        throw ctx.fail('clipboard_unavailable', err.message, {
-          platform: err.platform,
-          recovery: { hint: err.recoveryHint },
-        });
+      if (isClipboardOutcome(err)) {
+        if (err.category === 'clipboard_unavailable') {
+          throw ctx.fail('clipboard_unavailable', err.message, {
+            platform: err.platform,
+            recovery: { hint: err.recoveryHint },
+          });
+        }
+        if (err.category === 'clipboard_timeout') {
+          throw ctx.fail('clipboard_timeout', err.message, {
+            platform: err.platform,
+            ...ctx.recoveryFor('clipboard_timeout'),
+          });
+        }
       }
       throw err;
     }

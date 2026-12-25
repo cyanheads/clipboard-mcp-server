@@ -12,7 +12,13 @@ vi.mock('node:child_process', () => ({
 }));
 
 import { spawn } from 'node:child_process';
-import { MacosBackend } from '@/services/clipboard/macos-backend.js';
+import {
+  MACOS_CONCEALED_TYPE,
+  MacosBackend,
+  macosListTypeToFormat,
+  prepareMacosHtml,
+} from '@/services/clipboard/macos-backend.js';
+import { KILL_GRACE_MS } from '@/services/clipboard/types.js';
 import { scriptedSpawn } from './scripted-spawn.js';
 
 const mockSpawn = vi.mocked(spawn);
@@ -1012,5 +1018,401 @@ describe('MacosBackend — files (#59)', () => {
     );
     const result = await backend.read('files', FULL);
     expect(result).not.toHaveProperty('omittedPaths');
+  });
+});
+
+describe('MacosBackend — HTML UTF-8 <meta charset="utf-8"> prefix (#62)', () => {
+  let backend: MacosBackend;
+
+  beforeEach(() => {
+    backend = new MacosBackend();
+    vi.resetAllMocks();
+  });
+
+  async function writeHtml(html: string) {
+    const fake = scriptedSpawn(() => ({ stdout: 'ok' }));
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    const result = await backend.write(html, 'html');
+    const env = envelopeOf(fake.calls[0]?.stdin);
+    return {
+      result,
+      publishedHtml: Buffer.from(env.html ?? '', 'base64').toString('utf8'),
+      publishedText: Buffer.from(env.text ?? '', 'base64').toString('utf8'),
+    };
+  }
+
+  it('prepends <meta charset="utf-8"> for non-ASCII HTML while keeping caller byteSize and plain-text fallback', async () => {
+    const html = '<p>Café — it’s 5 €</p>';
+    const { result, publishedHtml, publishedText } = await writeHtml(html);
+    expect(publishedHtml).toBe(`<meta charset="utf-8">${html}`);
+    expect(publishedText).toBe('Café — it’s 5 €');
+    expect(result).toEqual({ format: 'html', byteSize: Buffer.byteLength(html, 'utf8') });
+  });
+
+  it.each([
+    ['ASCII-only HTML', '<p>Hello world &amp; 100%</p>'],
+    ['BOM-led ASCII HTML', '\ufeff<p>x</p>'],
+    ['BOM-led non-ASCII HTML', '\ufeff<p>Café</p>'],
+    ['opening double-quoted charset', '<meta charset="utf-8"><p>Café</p>'],
+    ['opening single-quoted charset', "<meta charset='utf-8'><p>Café</p>"],
+    ['opening unquoted charset', '<meta charset=utf-8><p>Café</p>'],
+    ['opening uppercase charset', '<META CHARSET="UTF-8"><p>Café</p>'],
+    ['opening self-closing charset', '<meta charset="utf-8" /><p>Café</p>'],
+    ['leading ASCII whitespace before meta', ' \t\r\n<meta charset="utf-8"><p>Café</p>'],
+    [
+      'opening http-equiv Content-Type',
+      '<meta http-equiv="Content-Type" content="text/html; charset=utf-8"><p>Café</p>',
+    ],
+    [
+      'opening http-equiv single-quoted uppercase',
+      "<META HTTP-EQUIV='content-type' CONTENT='text/html; charset=UTF-8'/><p>Café</p>",
+    ],
+    [
+      'opening http-equiv unquoted value with extra params',
+      '<meta http-equiv=Content-Type content="text/html; charset=utf-8; format=flowed"><p>Café</p>',
+    ],
+    [
+      'opening http-equiv with reversed attribute order',
+      '<meta content="text/html; charset=utf-8" http-equiv="Content-Type"><p>Café</p>',
+    ],
+    [
+      'opening meta with unrelated attrs before charset',
+      '<meta name="a>b" charset="utf-8"><p>Café</p>',
+    ],
+  ])('leaves %s unchanged', async (_label, html) => {
+    const { result, publishedHtml } = await writeHtml(html);
+    expect(publishedHtml).toBe(html);
+    expect(result.byteSize).toBe(Buffer.byteLength(html, 'utf8'));
+  });
+
+  it.each([
+    ['DOCTYPE before non-ASCII', '<!DOCTYPE html><meta charset="utf-8"><p>Café</p>'],
+    [
+      'html wrapper before meta',
+      '<html><head><meta charset="utf-8"></head><body>Café</body></html>',
+    ],
+    ['iso-8859-1 meta', '<meta charset="iso-8859-1"><p>Café</p>'],
+    ['prefix-colliding utf-80', '<meta charset="utf-80"><p>Café</p>'],
+    ['data-charset attribute', '<meta data-charset="utf-8"><p>Café</p>'],
+    [
+      'http-equiv data-charset param',
+      '<meta http-equiv="Content-Type" content="text/html; data-charset=utf-8"><p>Café</p>',
+    ],
+    [
+      'http-equiv utf-80 param',
+      '<meta http-equiv="Content-Type" content="text/html; charset=utf-80"><p>Café</p>',
+    ],
+    ['non-meta tag starting with meta', '<metadata charset="utf-8"><p>Café</p>'],
+    ['unclosed meta tag', '<meta charset="utf-8" Café'],
+    ['non-ASCII whitespace before meta', '\u00a0<meta charset="utf-8"><p>Café</p>'],
+  ])('prefixes %s with <meta charset="utf-8">', async (_label, html) => {
+    const { result, publishedHtml } = await writeHtml(html);
+    expect(publishedHtml).toBe(`<meta charset="utf-8">${html}`);
+    expect(result.byteSize).toBe(Buffer.byteLength(html, 'utf8'));
+  });
+});
+
+describe('prepareMacosHtml — linear thread-CPU scaling (#62)', () => {
+  const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000] as const;
+  const SAMPLES = 5;
+
+  function threadCpuPerCallUs(fn: () => void, iterations: number): number {
+    const before = process.threadCpuUsage();
+    for (let i = 0; i < iterations; i++) fn();
+    const diff = process.threadCpuUsage(before);
+    return (diff.user + diff.system) / iterations;
+  }
+
+  function iterationsFor(size: number): number {
+    return Math.max(4, Math.ceil(320_000 / size));
+  }
+
+  const SHAPES: Array<[string, (size: number) => string]> = [
+    [
+      'repeated opener without closer',
+      (n) => `${'<meta '.repeat(Math.ceil(n / 6)).slice(0, n - 1)}é`,
+    ],
+    [
+      'long attribute list inside opening meta',
+      (n) => `<meta ${'a="x" '.repeat(Math.ceil(n / 6)).slice(0, n - 24)}charset="utf-8">é`,
+    ],
+    ['leading ASCII whitespace before meta', (n) => `${' '.repeat(n - 23)}<meta charset="utf-8">é`],
+    ['unclosed quoted attribute value', (n) => `<meta a="${'x'.repeat(n - 10)}é`],
+    [
+      'long http-equiv content parameter list',
+      (n) =>
+        `<meta http-equiv="content-type" content="text/html${'; x=1'.repeat(Math.ceil(n / 5)).slice(0, n - 68)}; charset=utf-8">é`,
+    ],
+    [
+      'single long line ending in LF',
+      (n) => `<meta ${'a '.repeat(Math.ceil(n / 2)).slice(0, n - 8)}é\n`,
+    ],
+    [
+      'repeated CRLF breaks inside meta',
+      (n) => `<meta${'  \r\n'.repeat(Math.ceil(n / 4)).slice(0, n - 22)}charset="utf-8">é`,
+    ],
+  ];
+
+  it.each(SHAPES)(
+    'scales linearly across 5k to 320k characters for %s',
+    (_label, makeInput) => {
+      const baseSize = SIZES[0];
+      const baseInput = makeInput(baseSize);
+      const baseIters = iterationsFor(baseSize);
+      // Warm up JIT before sampling.
+      for (let i = 0; i < 8; i++) prepareMacosHtml(baseInput);
+
+      for (const size of SIZES.slice(1)) {
+        const input = makeInput(size);
+        const iters = iterationsFor(size);
+        const scale = size / baseSize;
+        let minLargeUs = Number.POSITIVE_INFINITY;
+        let minGrowth = Number.POSITIVE_INFINITY;
+
+        for (let sample = 0; sample < SAMPLES; sample++) {
+          const baseUs = threadCpuPerCallUs(() => {
+            prepareMacosHtml(baseInput);
+          }, baseIters);
+          const largeUs = threadCpuPerCallUs(() => {
+            prepareMacosHtml(input);
+          }, iters);
+          minLargeUs = Math.min(minLargeUs, largeUs);
+          minGrowth = Math.min(minGrowth, largeUs / Math.max(baseUs, 1));
+        }
+
+        expect(minLargeUs).toBeLessThan(250_000);
+        if (scale === 64) {
+          expect(minGrowth).toBeLessThan(256);
+        } else if (scale >= 4) {
+          expect(minGrowth).toBeLessThan(scale * 3.5);
+        }
+      }
+    },
+    0,
+  );
+});
+
+describe('MacosBackend — AbortSignal and hung subprocess termination (#63)', () => {
+  let backend: MacosBackend;
+
+  beforeEach(() => {
+    backend = new MacosBackend();
+    vi.resetAllMocks();
+  });
+
+  it('rejects immediately without spawning osascript when signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(backend.inspect(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(backend.read('text', FULL, undefined, controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.write('hi', 'text', controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(backend.clear(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('kills a hung osascript helper with SIGTERM and escalates to SIGKILL when it ignores SIGTERM', async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = scriptedSpawn(() => ({ hang: 'ignore-sigterm' }));
+      mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+      const controller = new AbortController();
+
+      const pending = backend.read('text', FULL, undefined, controller.signal);
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM']);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(fake.calls[0]?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('detaches the abort listener once osascript settles so later aborts never kill anything', async () => {
+    const fake = scriptedSpawn(() => ({ stdout: inspection([]) }));
+    mockSpawn.mockImplementation(fake.spawnImpl as unknown as typeof spawn);
+    const controller = new AbortController();
+
+    await backend.inspect(controller.signal);
+    controller.abort();
+    expect(fake.calls[0]?.killSignals).toEqual([]);
+  });
+});
+
+describe('MacosBackend — listTypes (#65) and confidential marker (#64)', () => {
+  let backend: MacosBackend;
+
+  beforeEach(() => {
+    backend = new MacosBackend();
+    vi.resetAllMocks();
+  });
+
+  it('listTypes() returns pb.types without reading representation payloads', async () => {
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({ stdout: JSON.stringify(['public.utf8-plain-text', 'public.file-url']) }),
+    );
+    await expect(backend.listTypes()).resolves.toEqual([
+      'public.utf8-plain-text',
+      'public.file-url',
+    ]);
+    const script = lastScript();
+    expect(script).toContain('pb.types');
+    expect(script).not.toContain('dataForType');
+    expect(script).not.toContain('stringForType');
+    expect(script).not.toContain('pasteboardItems');
+  });
+
+  it('listTypes() returns empty array for empty pasteboard and rejects malformed output as unreadable', async () => {
+    mockSpawn.mockReturnValueOnce(fakeChild({ stdout: '[]' }));
+    await expect(backend.listTypes()).resolves.toEqual([]);
+
+    for (const bad of ['not json', '{"a":1}', '[123]']) {
+      mockSpawn.mockReturnValueOnce(fakeChild({ stdout: bad }));
+      await expect(backend.listTypes()).rejects.toMatchObject({
+        _inspectUnreadable: true,
+        platform: 'macOS',
+      });
+    }
+  });
+
+  it('listTypes() rejects immediately when signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(backend.listTypes(controller.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('macosListTypeToFormat maps public.file-url to files by type name', () => {
+    expect(macosListTypeToFormat('public.file-url')).toBe('files');
+    expect(macosListTypeToFormat('public.utf8-plain-text')).toBe('text');
+    expect(macosListTypeToFormat('public.html')).toBe('html');
+    expect(macosListTypeToFormat('public.rtf')).toBe('rtf');
+    expect(macosListTypeToFormat('public.png')).toBe('image');
+    expect(macosListTypeToFormat(MACOS_CONCEALED_TYPE)).toBeNull();
+    expect(macosListTypeToFormat('com.adobe.pdf')).toBeNull();
+  });
+
+  it.each(READ_FORMATS)(
+    'read(%s) checks src.types for org.nspasteboard.ConcealedType and propagates confidential: true',
+    async (format) => {
+      mockSpawn.mockReturnValueOnce(
+        fakeChild({
+          stdout: JSON.stringify({
+            present: true,
+            total: 3,
+            contentBase64: Buffer.from('abc').toString('base64'),
+            revision: CHANGE_COUNT,
+            itemCount: 1,
+            confidential: true,
+          }),
+        }),
+      );
+      const result = await backend.read(format, FULL);
+      expect(result.confidential).toBe(true);
+      const script = lastScript();
+      expect(script).toContain('src.types');
+      expect(script).toContain(`'${MACOS_CONCEALED_TYPE}'`);
+      expect(script).toContain('if (result.present && confidential) result.confidential = true;');
+    },
+  );
+});
+
+describe('MacosBackend — readRaw (#67)', () => {
+  let backend: MacosBackend;
+
+  beforeEach(() => {
+    backend = new MacosBackend();
+    vi.resetAllMocks();
+  });
+
+  it('passes type via osascript argv after -- and never interpolates it into script source', async () => {
+    const weirdType = `--flag' "x" \`$(id)\`\n:weird`;
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        stdout: JSON.stringify({
+          present: true,
+          total: 4,
+          contentBase64: Buffer.from('data').toString('base64'),
+          revision: CHANGE_COUNT,
+          itemCount: 2,
+          encoding: 'utf-8',
+          confidential: true,
+        }),
+      }),
+    );
+
+    const res = await backend.readRaw(weirdType, FULL);
+    expect(res).toEqual({
+      type: weirdType,
+      encoding: 'utf-8',
+      content: Buffer.from('data'),
+      totalByteSize: 4,
+      revision: CHANGE_COUNT,
+      itemCount: 2,
+      itemScope: 'pasteboard',
+      confidential: true,
+    });
+
+    const [, args] = mockSpawn.mock.calls[0] as [string, string[]];
+    const dashDash = args.indexOf('--');
+    expect(dashDash).toBeGreaterThan(-1);
+    expect(args.slice(dashDash + 1)).toEqual([weirdType]);
+    expect(scriptOf(args)).not.toContain(weirdType);
+    expect(scriptOf(args)).toContain('src.types');
+    expect(scriptOf(args)).toContain('rangeOfDataOptionsRange');
+    expect(scriptOf(args)).toContain('NSUTF8StringEncoding');
+  });
+
+  it('passes item after type in argv and omits itemScope on single-item reads', async () => {
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        stdout: JSON.stringify({
+          present: true,
+          total: 2,
+          contentBase64: Buffer.from([0x00, 0xff]).toString('base64'),
+          revision: CHANGE_COUNT,
+          itemCount: 3,
+          encoding: 'base64',
+        }),
+      }),
+    );
+
+    const res = await backend.readRaw('com.example.bin', FULL, 1);
+    expect(res.encoding).toBe('base64');
+    expect(res.itemScope).toBeUndefined();
+    const [, args] = mockSpawn.mock.calls[0] as [string, string[]];
+    expect(args.slice(args.indexOf('--') + 1)).toEqual(['com.example.bin', '1']);
+  });
+
+  it('rejects NUL-containing type names as format_unavailable without spawning osascript', async () => {
+    await expect(backend.readRaw('bad\0type', FULL)).rejects.toMatchObject({
+      _clipboardOutcome: true,
+      category: 'format_unavailable',
+      platform: 'macOS',
+    });
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing encoding in envelope as SerializationError', async () => {
+    mockSpawn.mockReturnValueOnce(
+      fakeChild({
+        stdout: JSON.stringify({
+          present: true,
+          total: 2,
+          contentBase64: Buffer.from('hi').toString('base64'),
+          revision: CHANGE_COUNT,
+          itemCount: 1,
+        }),
+      }),
+    );
+    await expect(backend.readRaw('public.vcard', FULL)).rejects.toThrow(/unreadable response/);
   });
 });

@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import type { ByteRange } from './types.js';
+import type { ByteRange, RawEncoding } from './types.js';
 
 /** Result of streaming a child process's stdout through a byte window. */
 export interface ByteWindowResult {
@@ -61,6 +61,49 @@ export async function collectHashedByteWindow(
   stream.on('data', (chunk: Buffer) => hash.update(chunk));
   const result = await collectByteWindow(stream, range);
   return { ...result, sha256: hash.digest('base64url') };
+}
+
+/**
+ * `collectHashedByteWindow`, plus streaming full-payload UTF-8 and no-NUL
+ * validation in O(1) memory: `encoding` is `'utf-8'` iff every byte of the
+ * full stream is valid UTF-8 with no NUL bytes (zero-byte streams included),
+ * else `'base64'`, so every slice of the same representation reports the same
+ * encoding.
+ */
+export async function collectHashedRawByteWindow(
+  stream: Readable,
+  range: ByteRange,
+): Promise<ByteWindowResult & { encoding: RawEncoding; sha256: string }> {
+  const hash = createHash('sha256');
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let validUtf8NoNul = true;
+  // Attached in the same tick as collectByteWindow's listener: all see every chunk.
+  stream.on('data', (chunk: Buffer) => {
+    hash.update(chunk);
+    if (!validUtf8NoNul) return;
+    if (chunk.includes(0)) {
+      validUtf8NoNul = false;
+      return;
+    }
+    try {
+      decoder.decode(chunk, { stream: true });
+    } catch {
+      validUtf8NoNul = false;
+    }
+  });
+  const result = await collectByteWindow(stream, range);
+  if (validUtf8NoNul) {
+    try {
+      decoder.decode();
+    } catch {
+      validUtf8NoNul = false;
+    }
+  }
+  return {
+    ...result,
+    sha256: hash.digest('base64url'),
+    encoding: validUtf8NoNul ? 'utf-8' : 'base64',
+  };
 }
 
 /** Count the bytes in `stream` without retaining any of them. */

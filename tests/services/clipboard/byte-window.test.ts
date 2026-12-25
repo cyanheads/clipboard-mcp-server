@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import {
   collectByteWindow,
   collectHashedByteWindow,
+  collectHashedRawByteWindow,
   countBytes,
   trimToUtf8Boundaries,
 } from '@/services/clipboard/byte-window.js';
@@ -228,5 +229,70 @@ describe('collectHashedByteWindow (#38)', () => {
     const promise = collectHashedByteWindow(stream, { offset: 0, limit: 10 });
     stream.emit('error', new Error('boom'));
     await expect(promise).rejects.toThrow('boom');
+  });
+});
+
+describe('collectHashedRawByteWindow (#67)', () => {
+  const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('base64url');
+
+  it('reports utf-8 for empty stream, ASCII, UTF-8 BOM, and multi-byte sequences split across chunks', async () => {
+    const empty = await collectHashedRawByteWindow(streamOf([]), { offset: 0, limit: 10 });
+    expect(empty).toEqual({
+      window: Buffer.alloc(0),
+      totalByteSize: 0,
+      sha256: sha256(Buffer.alloc(0)),
+      encoding: 'utf-8',
+    });
+
+    const emoji = Buffer.from('\uFEFFHello 🌍 世界', 'utf8');
+    // Split mid-codepoint across chunks (bytes 0..8, 8..10, 10..end).
+    const split = await collectHashedRawByteWindow(
+      streamOf([emoji.subarray(0, 8), emoji.subarray(8, 10), emoji.subarray(10)]),
+      { offset: 0, limit: 64 },
+    );
+    expect(split.encoding).toBe('utf-8');
+    expect(split.window.equals(emoji)).toBe(true);
+    expect(split.sha256).toBe(sha256(emoji));
+  });
+
+  it('reports base64 consistently across slice 0 and later slices when NUL or invalid UTF-8 lies past slice 0', async () => {
+    const withLateNul = Buffer.concat([
+      Buffer.from('abcdefgh'),
+      Buffer.from([0x00]),
+      Buffer.from('ijkl'),
+    ]);
+    const nulSlice0 = await collectHashedRawByteWindow(streamOf([withLateNul]), {
+      offset: 0,
+      limit: 4,
+    });
+    const nulSlice1 = await collectHashedRawByteWindow(streamOf([withLateNul]), {
+      offset: 4,
+      limit: 16,
+    });
+    expect(nulSlice0.encoding).toBe('base64');
+    expect(nulSlice1.encoding).toBe('base64');
+    expect(nulSlice0.window.toString('utf8')).toBe('abcd');
+    expect(nulSlice0.sha256).toBe(nulSlice1.sha256);
+
+    const withLateBadUtf8 = Buffer.concat([Buffer.from('abcdefgh'), Buffer.from([0xff, 0xfe])]);
+    const badSlice0 = await collectHashedRawByteWindow(streamOf([withLateBadUtf8]), {
+      offset: 0,
+      limit: 4,
+    });
+    const badSlice1 = await collectHashedRawByteWindow(streamOf([withLateBadUtf8]), {
+      offset: 4,
+      limit: 16,
+    });
+    expect(badSlice0.encoding).toBe('base64');
+    expect(badSlice1.encoding).toBe('base64');
+    expect(badSlice0.sha256).toBe(badSlice1.sha256);
+  });
+
+  it('reports base64 when a multi-byte UTF-8 sequence is truncated at EOF', async () => {
+    // Leading 2 bytes of a 4-byte emoji with no continuation bytes at EOF.
+    const truncated = Buffer.from([0x61, 0x62, 0xf0, 0x9f]);
+    const res = await collectHashedRawByteWindow(streamOf([truncated]), { offset: 0, limit: 2 });
+    expect(res.encoding).toBe('base64');
+    expect(res.totalByteSize).toBe(4);
   });
 });

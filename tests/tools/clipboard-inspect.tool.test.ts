@@ -178,6 +178,37 @@ describe('clipboardInspect — surfaced failures (#23)', () => {
     expect(entry?.recovery).toMatch(/WAYLAND_DISPLAY/);
   });
 
+  it('declares and maps clipboard_timeout as retryable Timeout directing to copy again or clipboard_write (#63)', async () => {
+    const entry = clipboardInspect.errors?.find((e) => e.reason === 'clipboard_timeout');
+    expect(entry?.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(entry?.retryable).toBe(true);
+    expect(entry?.recovery).toMatch(/copy/i);
+    expect(entry?.recovery).toMatch(/clipboard_write/);
+
+    serviceThrowing(
+      clipboardOutcome(
+        'macOS',
+        'Clipboard inspection timed out while waiting for the clipboard owner.',
+        {
+          category: 'clipboard_timeout',
+        },
+      ),
+    );
+
+    const ctx = createMockContext({ errors: clipboardInspect.errors });
+    await expect(
+      clipboardInspect.handler(clipboardInspect.input.parse({}), ctx),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: {
+        reason: 'clipboard_timeout',
+        retryable: true,
+        platform: 'macOS',
+        recovery: { hint: expect.stringMatching(/clipboard_write/) },
+      },
+    });
+  });
+
   it('rethrows an unrelated backend failure unchanged', async () => {
     serviceThrowing(new Error('xclip exited 1: cannot open display'));
 
@@ -448,6 +479,12 @@ describe('clipboardInspect — surfaced failures (#23)', () => {
     it('says availableFormats lists only what clipboard_read can return', () => {
       expect(clipboardInspect.output.shape.availableFormats.description).toMatch(
         /clipboard_read can return/,
+      );
+    });
+
+    it('points rawTypes description at clipboard_read({ type }) (#67)', () => {
+      expect(clipboardInspect.output.shape.rawTypes.description).toMatch(
+        /clipboard_read\(\{ type \}\)/,
       );
     });
   });

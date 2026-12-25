@@ -3,6 +3,7 @@
  * @module services/clipboard/types
  */
 
+import type { ChildProcess } from 'node:child_process';
 import { serializationError } from '@cyanheads/mcp-ts-core/errors';
 
 /**
@@ -15,9 +16,47 @@ export type ClipboardFormat = 'text' | 'html' | 'rtf' | 'image' | 'files';
  * How a read with no `item` drew on a clipboard holding more than one item
  * (macOS only — Linux and Windows hold one): `first` — the first item carrying
  * the format; `joined` — every item's representation joined by the platform
- * (AppKit joins text and RTF items); `all` — every item's value (`files`).
+ * (AppKit joins text and RTF items); `all` — every item's value (`files`);
+ * `pasteboard` — pasteboard-level data for a raw type read.
  */
-export type ItemScope = 'first' | 'joined' | 'all';
+export type ItemScope = 'first' | 'joined' | 'all' | 'pasteboard';
+
+/** How a raw-type read's `content` is encoded: UTF-8 text or base64 bytes. */
+export type RawEncoding = 'utf-8' | 'base64';
+
+/** Sentinel thrown when clipboard content exceeds a size or image-scaling cap. */
+export interface ContentTooLargeError {
+  _contentTooLarge: true;
+  bytes: number;
+  format?: string;
+  limit: number;
+  /** Maximum pixel count allowed when scaling an image. */
+  pixelLimit?: number;
+  /** Source image pixel count when scaling failed the pixel cap. */
+  pixels?: number;
+  /** Distinguishes scaling-path caps from standard read/write limits. */
+  scaleCap?: 'source_bytes' | 'source_pixels' | 'scaled_bytes' | 'unscaled_bytes';
+}
+
+/** Type guard for ContentTooLargeError sentinels thrown by the service. */
+export function isContentTooLarge(err: unknown): err is ContentTooLargeError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    '_contentTooLarge' in err &&
+    (err as { _contentTooLarge: unknown })._contentTooLarge === true
+  );
+}
+
+/** Build a `ContentTooLargeError` sentinel. */
+export function contentTooLarge(
+  details: Omit<ContentTooLargeError, '_contentTooLarge'>,
+): Error & ContentTooLargeError {
+  return Object.assign(new Error('content_too_large'), {
+    _contentTooLarge: true as const,
+    ...details,
+  });
+}
 
 /** Item metadata every backend read reports beside its bytes. */
 export interface ReadItems {
@@ -93,20 +132,31 @@ export function isInspectUnreadable(err: unknown): err is Error & InspectUnreada
  * - `format_unavailable` — the clipboard holds content, but not the requested representation.
  * - `representation_changed` — the clipboard changed while one read was in progress.
  * - `clipboard_unavailable` — the helper is missing, or it cannot reach the desktop session.
+ * - `clipboard_timeout` — the clipboard owner or helper did not respond before the call deadline.
  */
 export type ClipboardOutcomeCategory =
   | 'empty'
   | 'format_unavailable'
   | 'representation_changed'
-  | 'clipboard_unavailable';
+  | 'clipboard_unavailable'
+  | 'clipboard_timeout';
 
 /** Category-specific fields: an unavailable clipboard always says how to recover. */
 export type ClipboardOutcomeDetails =
-  | { category: Exclude<ClipboardOutcomeCategory, 'clipboard_unavailable'> }
+  | { category: Exclude<ClipboardOutcomeCategory, 'clipboard_unavailable' | 'clipboard_timeout'> }
   | {
       category: 'clipboard_unavailable';
       /** Next step for the caller — the install command or the session variable to fix. */
       recoveryHint: string;
+    }
+  | {
+      category: 'clipboard_timeout';
+      /**
+       * Plain text captured before a write or clear that timed out in flight,
+       * when safe to surface for recovery. Absent on read/inspect timeouts or
+       * when no recoverable prior text was captured.
+       */
+      previousContent?: string;
     };
 
 /**
@@ -180,8 +230,12 @@ export function parseNativeTypeEntries(raw: string, platform: string): RawTypeEn
 
 /** The window a ranged read helper returned for a present representation. */
 export interface RangedReadWindow {
+  /** True when the source application marked the clipboard content confidential. */
+  confidential?: true;
   /** Base64 of the requested `[offset, offset + limit)` byte window. */
   contentBase64: string;
+  /** Raw-type encoding (`'utf-8' | 'base64'`), present on raw-type reads only. */
+  encoding?: RawEncoding;
   /** Image height in pixels (image reads only). */
   height?: number;
   /** Number of items on the clipboard, when the helper reports it (macOS). */
@@ -239,7 +293,9 @@ export function parseRangedReadEnvelope(
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw unreadable();
   const envelope = parsed as {
     changed?: unknown;
+    confidential?: unknown;
     contentBase64?: unknown;
+    encoding?: unknown;
     height?: unknown;
     itemCount?: unknown;
     omittedPaths?: unknown;
@@ -255,16 +311,28 @@ export function parseRangedReadEnvelope(
       category: 'format_unavailable',
     });
   }
-  const { total, contentBase64, revision, width, height, itemCount, omittedPaths } = envelope;
+  const {
+    total,
+    contentBase64,
+    encoding,
+    revision,
+    width,
+    height,
+    itemCount,
+    omittedPaths,
+    confidential,
+  } = envelope;
   if (
     typeof total !== 'number' ||
     typeof contentBase64 !== 'string' ||
     typeof revision !== 'string' ||
     revision === '' ||
+    (encoding !== undefined && encoding !== 'utf-8' && encoding !== 'base64') ||
     (width !== undefined && typeof width !== 'number') ||
     (height !== undefined && typeof height !== 'number') ||
     (itemCount !== undefined && !isCount(itemCount)) ||
-    (omittedPaths !== undefined && !isCount(omittedPaths))
+    (omittedPaths !== undefined && !isCount(omittedPaths)) ||
+    (confidential !== undefined && typeof confidential !== 'boolean')
   ) {
     throw unreadable();
   }
@@ -272,10 +340,12 @@ export function parseRangedReadEnvelope(
     total,
     contentBase64,
     revision,
+    ...(encoding !== undefined && { encoding }),
     ...(width !== undefined && { width }),
     ...(height !== undefined && { height }),
     ...(itemCount !== undefined && { itemCount }),
     ...(omittedPaths !== undefined && { omittedPaths }),
+    ...(confidential === true && { confidential: true as const }),
   };
 }
 
@@ -285,7 +355,7 @@ export function toReadResult(
   window: RangedReadWindow,
   items: ReadItems,
 ): ReadResult {
-  const { total, contentBase64, revision, width, height, omittedPaths } = window;
+  const { total, contentBase64, revision, width, height, omittedPaths, confidential } = window;
   return {
     format,
     content: Buffer.from(contentBase64, 'base64'),
@@ -296,6 +366,26 @@ export function toReadResult(
     ...(omittedPaths !== undefined && omittedPaths > 0 && { omittedPaths }),
     ...(width !== undefined && { width }),
     ...(height !== undefined && { height }),
+    ...(confidential && { confidential: true as const }),
+  };
+}
+
+/** The `RawReadResult` for a window a ranged raw-type helper returned. */
+export function toRawReadResult(
+  type: string,
+  window: RangedReadWindow & { encoding: RawEncoding },
+  items: ReadItems,
+): RawReadResult {
+  const { total, contentBase64, encoding, revision, confidential } = window;
+  return {
+    type,
+    encoding,
+    content: Buffer.from(contentBase64, 'base64'),
+    totalByteSize: total,
+    revision,
+    itemCount: items.itemCount,
+    ...(items.itemScope !== undefined && { itemScope: items.itemScope }),
+    ...(confidential && { confidential: true as const }),
   };
 }
 
@@ -355,6 +445,8 @@ export interface ByteRange {
 
 /** Result of reading clipboard content. */
 export interface ReadResult {
+  /** True when the source application marked the clipboard content confidential. */
+  confidential?: true;
   /** The byte window `[range.offset, range.offset + range.limit)` of the representation. */
   content: Buffer;
   /** The format that was actually read. */
@@ -394,6 +486,8 @@ export interface RangedReadResult {
   byteSize: number;
   /** True once this call's window reaches the end of the representation. */
   complete: boolean;
+  /** True when the source application marked the clipboard content confidential. */
+  confidential?: true;
   /** The trimmed byte window. */
   content: Buffer;
   /** The format that was actually read. */
@@ -410,41 +504,203 @@ export interface RangedReadResult {
   omittedPaths?: number;
   /**
    * Opaque token for the value, format, and item this window was cut from:
-   * `<format>:<revision>`, or `<format>#<item>:<revision>` for a read of one item.
+   * `<format>:<revision>`, `<format>#<item>:<revision>`, or
+   * `image@<maxDimension>:<revision>` / `image#<item>@<maxDimension>:<revision>`.
    */
   representationId: string;
+  /** Internal (stripped before tool output): original dimensions when an image was downscaled. */
+  scaledFrom?: { height: number; width: number };
   /** Total byte size of the full representation. */
   totalByteSize: number;
   /** Image width in pixels (present only for image format). */
   width?: number;
 }
 
+/** Result of reading a raw platform type from a backend, bounded to `range`. */
+export interface RawReadResult {
+  /** True when the source application marked the clipboard content confidential. */
+  confidential?: true;
+  /** The byte window `[range.offset, range.offset + range.limit)` of the representation. */
+  content: Buffer;
+  /** Encoding derived from the full representation: `'utf-8'` iff valid UTF-8 with no NUL, else `'base64'`. */
+  encoding: RawEncoding;
+  /** Number of items on the clipboard (see `ReadItems`). */
+  itemCount: number;
+  /** How a read with no `item` drew on a multi-item clipboard (see `ItemScope`). */
+  itemScope?: ItemScope;
+  /** Identity of the full representation `content` was cut from. */
+  revision: string;
+  /** Total byte size of the full representation. */
+  totalByteSize: number;
+  /** Exact platform type identifier read. */
+  type: string;
+}
+
+/** Result of `ClipboardService.readRaw()` — a byte window plus continuation metadata. */
+export interface RangedRawReadResult {
+  /** Bytes returned by this call (`content.byteLength`). */
+  byteSize: number;
+  /** True once this call's window reaches the end of the representation. */
+  complete: boolean;
+  /** True when the source application marked the clipboard content confidential. */
+  confidential?: true;
+  /** The byte window (UTF-8-boundary trimmed when `encoding === 'utf-8'`, untrimmed when `'base64'`). */
+  content: Buffer;
+  /** Encoding of the full representation (`'utf-8'` or `'base64'`). */
+  encoding: RawEncoding;
+  /** Always `'raw'`. */
+  format: 'raw';
+  /** Number of items on the clipboard (see `ReadItems`). */
+  itemCount: number;
+  /** How a read with no `item` drew on a multi-item clipboard (see `ItemScope`). */
+  itemScope?: ItemScope;
+  /** Offset to pass to the next call. Absent once `complete` is true. */
+  nextOffset?: number;
+  /** Opaque token: `raw:<base64url(type)>:<revision>` or `raw#<item>:<base64url(type)>:<revision>`. */
+  representationId: string;
+  /** Total byte size of the full representation. */
+  totalByteSize: number;
+  /** Exact platform type identifier read. */
+  type: string;
+}
+
+/**
+ * Grace window between `SIGTERM` and `SIGKILL` when aborting a hung clipboard
+ * helper subprocess, in milliseconds.
+ */
+export const KILL_GRACE_MS = 200;
+
+/**
+ * Normalize an aborted signal's `reason` into an `Error` instance so callers
+ * and Promises always reject with an `Error` while preserving `AbortError` /
+ * `TimeoutError` names and existing `Error` reasons.
+ */
+export function abortReason(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const message =
+    signal.reason !== undefined ? String(signal.reason) : 'The operation was aborted.';
+  return Object.assign(new Error(message), { name: 'AbortError' });
+}
+
+/**
+ * True for an abort or timeout error produced by an `AbortSignal` (`AbortError`
+ * or `TimeoutError`) or a `clipboard_timeout` outcome sentinel.
+ */
+export function isAbortOrTimeout(err: unknown): boolean {
+  if (isClipboardOutcome(err) && err.category === 'clipboard_timeout') return true;
+  return err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+}
+
+/**
+ * Wire `signal` to terminate a spawned clipboard helper if aborted before it
+ * settles: sends `SIGTERM` to `child.pid` only (never a process group), arms an
+ * unref'd `SIGKILL` fallback cleared on `exit`/`close`, destroys open stdio
+ * pipes, and invokes `onAbort` with the normalized abort error. Returns a
+ * cleanup function that every settlement path must call so settled daemons
+ * (`xclip`, `wl-copy`) are never killed later.
+ */
+export function attachAbortKill(
+  child: ChildProcess,
+  signal: AbortSignal | undefined,
+  onAbort: (error: Error) => void,
+): () => void {
+  if (!signal) return () => undefined;
+
+  const handleAbort = () => {
+    // Only signal the child if it has not already exited; child.kill targets
+    // child.pid alone (never -child.pid).
+    if (child.exitCode == null && child.signalCode == null) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Process already exited.
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Process already exited.
+        }
+      }, KILL_GRACE_MS);
+      killTimer.unref?.();
+      const clearKillTimer = () => clearTimeout(killTimer);
+      child.once('exit', clearKillTimer);
+      child.once('close', clearKillTimer);
+    }
+    child.stdin?.destroy?.();
+    child.stdout?.destroy?.();
+    child.stderr?.destroy?.();
+    onAbort(abortReason(signal));
+  };
+
+  if (signal.aborted) {
+    handleAbort();
+    return () => undefined;
+  }
+
+  signal.addEventListener('abort', handleAbort, { once: true });
+  return () => {
+    signal.removeEventListener('abort', handleAbort);
+  };
+}
+
+/**
+ * Best-effort pre-write clipboard capture attached to `WriteResult` and
+ * `ClearResult` so an unintended overwrite or clear stays recoverable.
+ */
+export interface PriorCaptureMetadata {
+  /**
+   * Plain text that was on the clipboard immediately before this write or
+   * clear, for recovery from an unintended overwrite. Absent when the
+   * clipboard was empty, held no text representation, its text was marked
+   * confidential by its source, exceeded the read size limit, or reading it
+   * hit the pre-write timeout.
+   */
+  previousContent?: string;
+  /**
+   * Semantic formats present on the clipboard immediately before this write or
+   * clear, in `FORMAT_PRIORITY` order. Empty when no recognized format was
+   * present; absent when listing prior types failed or timed out.
+   */
+  previousFormats?: ClipboardFormat[];
+  /**
+   * Internal flag (stripped before tool output): true when prior text was
+   * marked confidential by its source and omitted from `previousContent`.
+   */
+  priorConfidential?: true;
+  /**
+   * Internal flag (stripped before tool output): true when `previousFormats`
+   * is empty but non-metadata raw clipboard types were listed before the
+   * mutation.
+   */
+  priorHadUnrecognizedTypes?: true;
+  /**
+   * Internal flag (stripped before tool output): true when prior plain text
+   * was present as zero bytes, so `writeNotice` does not warn that text was lost.
+   */
+  priorTextEmpty?: true;
+  /**
+   * Internal flag (stripped before tool output): true when capturing prior
+   * clipboard contents hit the pre-write budget and the mutation proceeded
+   * without `previousContent`.
+   */
+  priorTimedOut?: true;
+}
+
 /** Result of writing clipboard content. */
-export interface WriteResult {
+export interface WriteResult extends PriorCaptureMetadata {
   /** Byte size of the written content. */
   byteSize: number;
   /** The format that was written. */
   format: 'text' | 'html';
-  /**
-   * Plain text that was on the clipboard immediately before this write, for
-   * recovery from an unintended overwrite. Absent when the clipboard was empty,
-   * held no text representation, or its text exceeded the read size limit.
-   */
-  previousContent?: string;
 }
 
 /** Result of clearing the clipboard. */
-export interface ClearResult {
+export interface ClearResult extends PriorCaptureMetadata {
   /** Always 0 — clearing publishes no content. */
   byteSize: number;
   /** Always true — this call cleared the clipboard instead of writing. */
   cleared: true;
-  /**
-   * Plain text that was on the clipboard immediately before this clear, for
-   * recovery from an unintended clear. Absent when the clipboard was empty,
-   * held no text representation, or its text exceeded the read size limit.
-   */
-  previousContent?: string;
 }
 
 /**
@@ -457,12 +713,22 @@ export interface ClipboardBackend {
    * Each backend uses its platform's ownership-releasing primitive — writing
    * empty content instead would leave a zero-byte representation behind.
    */
-  clear(): Promise<void>;
+  clear(signal?: AbortSignal): Promise<void>;
   /**
    * Inspect the clipboard: return type metadata without reading full content.
    * Platform: uses pb.types (macOS), TARGETS (X11), --list-types (Wayland), .GetFormats() (Windows).
    */
-  inspect(): Promise<InspectResult>;
+  inspect(signal?: AbortSignal): Promise<InspectResult>;
+
+  /**
+   * List the raw platform type identifiers currently on the clipboard without
+   * reading any representation payload.
+   * Platform: `pb.types` (macOS), `GetFormats($false)` (Windows), `TARGETS`
+   * (X11), `--list-types` (Wayland).
+   */
+  listTypes(signal?: AbortSignal): Promise<string[]>;
+  /** Human-readable platform name reported on outcomes (e.g. `macOS`, `Linux X11`). */
+  readonly platform?: string;
 
   /**
    * Read clipboard content in the specified format, bounded to `range`.
@@ -477,7 +743,30 @@ export interface ClipboardBackend {
    * more than one item. An `item` at or past `itemCount` throws
    * `format_unavailable`.
    */
-  read(format: ClipboardFormat, range: ByteRange, item?: number): Promise<ReadResult>;
+  read(
+    format: ClipboardFormat,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<ReadResult>;
+
+  /**
+   * Linux-only optional check: bounded read of `x-kde-passwordManagerHint`,
+   * returning true iff its exact bytes are UTF-8 `"secret"`.
+   */
+  readConfidentialHint?(signal?: AbortSignal): Promise<boolean>;
+
+  /**
+   * Read the raw bytes of one exact platform type identifier, bounded to
+   * `range`. Reports `encoding: 'utf-8'` when the full representation is valid
+   * UTF-8 with no NUL bytes (including zero-byte data), else `'base64'`.
+   */
+  readRaw(
+    type: string,
+    range: ByteRange,
+    item?: number,
+    signal?: AbortSignal,
+  ): Promise<RawReadResult>;
 
   /**
    * Write content to the clipboard.
@@ -486,5 +775,5 @@ export interface ClipboardBackend {
    * has no stripped fallback — Wayland offers the markup under the plain-text
    * types too, and an `xclip`-owned X11 selection answers any target with it.
    */
-  write(content: string, format: 'text' | 'html'): Promise<WriteResult>;
+  write(content: string, format: 'text' | 'html', signal?: AbortSignal): Promise<WriteResult>;
 }
