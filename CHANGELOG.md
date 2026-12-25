@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-25 · 🛡️ Security
+
+Adds per-call deadlines with clipboard_timeout, confidential clipboard marker guards, previousFormats reporting, PNG maxDimension downscaling, raw platform type reads, opt-in usage reporting, WHATWG HTML entity decoding, macOS UTF-8 HTML prefixing, and empty-format defaulting.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-11-21
 
 Adds a files format for copied file paths and item/itemCount for multi-item macOS pasteboards, returns RTF markup for macOS rtf reads, keeps line breaks in the HTML plain-text fallback, escapes clipboard_inspect's raw-type table, and fails an invalid CLIPBOARD_READ_ONLY behind the startup banner.

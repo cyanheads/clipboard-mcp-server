@@ -1,6 +1,6 @@
 # clipboard-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 17:36:56
+Generated on: 2026-12-25 18:42:39
 
 ```text
 clipboard-mcp-server/
@@ -165,6 +165,7 @@ clipboard-mcp-server/
 │   │       ├── linux-x11-backend.ts
 │   │       ├── macos-backend.ts
 │   │       ├── png-dimensions.ts
+│   │       ├── png-scale.ts
 │   │       ├── types.ts
 │   │       ├── uri-list.ts
 │   │       └── windows-backend.ts
@@ -193,6 +194,7 @@ clipboard-mcp-server/
 │   │       ├── macos-native.test.ts
 │   │       ├── png-dimensions.test.ts
 │   │       ├── png-fixtures.ts
+│   │       ├── png-scale.test.ts
 │   │       ├── scripted-spawn.ts
 │   │       ├── types.test.ts
 │   │       ├── uri-list-fixtures.ts
@@ -223,6 +225,7 @@ clipboard-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
